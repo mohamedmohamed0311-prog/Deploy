@@ -1168,3 +1168,196 @@ button.dash-card { color: inherit; font: inherit; }
 .rev-legend span {display:inline-flex;align-items:center;gap:7px;}
 .rev-key.selected {background:#0369a1;border:1px solid #38bdf8;border-radius:3px;width:13px;height:13px;}
 @media(max-width:640px){.rev-heading-icon{display:none}.rev-heading{align-items:flex-start}.rev-stats{grid-template-columns:1fr;gap:8px}.rev-stat{padding:12px}.rev-panel{padding:8px}.rev-scroll{overflow-x:auto;overscroll-behavior-x:contain}.revenue-grid{min-width:490px;gap:5px}.revenue-day,.rev-empty{min-height:68px;padding:6px}.revenue-day strong{font-size:.72rem}.rev-month{font-size:.9rem;padding:6px}.rev-legend{gap:8px 12px}}
+
+
+/* ================= UI POLISH LAYER (visual only, no logic) ================= */
+:root {
+    --ui-radius: 0.9rem;
+    --ui-ease: cubic-bezier(.2, .7, .2, 1);
+    --ui-shadow: 0 1px 2px rgba(15, 23, 42, .06), 0 8px 24px -12px rgba(15, 23, 42, .18);
+    --ui-shadow-hover: 0 2px 4px rgba(15, 23, 42, .08), 0 16px 32px -14px rgba(14, 165, 233, .35);
+}
+
+html { scroll-behavior: smooth; }
+body { -webkit-font-smoothing: antialiased; text-rendering: optimizeLegibility; }
+::selection { background: rgba(14, 165, 233, .28); }
+
+/* clear keyboard focus everywhere */
+:where(a, button, input, select, textarea, summary, [tabindex]):focus-visible {
+    outline: 2px solid #0ea5e9;
+    outline-offset: 2px;
+    border-radius: 0.5rem;
+}
+
+/* buttons: smooth hover + press feedback */
+button, label[class*="cursor-pointer"], a[class*="rounded"] {
+    transition: background-color .2s var(--ui-ease), color .2s var(--ui-ease),
+        box-shadow .2s var(--ui-ease), transform .15s var(--ui-ease), border-color .2s var(--ui-ease);
+}
+button:not(:disabled):active, label[class*="cursor-pointer"]:active { transform: scale(.97); }
+button:disabled { opacity: .55; cursor: not-allowed; }
+button[class*="bg-sky-5"]:not(:disabled):hover,
+button[class*="bg-emerald-"]:not(:disabled):hover,
+label[class*="bg-emerald-"]:hover { box-shadow: var(--ui-shadow-hover); transform: translateY(-1px); }
+
+/* form fields */
+input:not([type="checkbox"]):not([type="radio"]):not([type="file"]), select, textarea {
+    transition: border-color .2s var(--ui-ease), box-shadow .2s var(--ui-ease), background-color .2s var(--ui-ease);
+}
+input:not([type="checkbox"]):not([type="radio"]):not([type="file"]):focus, select:focus, textarea:focus {
+    outline: none;
+    border-color: #0ea5e9;
+    box-shadow: 0 0 0 4px rgba(14, 165, 233, .18);
+}
+input::placeholder, textarea::placeholder { opacity: .65; }
+
+/* cards: soft depth, lift on hover (only the main page cards) */
+main [class*="rounded-2xl"][class*="border"] { box-shadow: var(--ui-shadow); }
+main [class*="rounded-2xl"][class*="border"][class*="hover:"],
+.product-card, .service-card {
+    transition: transform .25s var(--ui-ease), box-shadow .25s var(--ui-ease);
+}
+main [class*="rounded-2xl"][class*="border"][class*="hover:"]:hover,
+.product-card:hover, .service-card:hover { transform: translateY(-3px); box-shadow: var(--ui-shadow-hover); }
+
+/* tables: clearer header, zebra hint, easy-to-read rows */
+table thead th {
+    position: sticky; top: 0;
+    letter-spacing: .02em;
+    backdrop-filter: blur(6px);
+}
+table tbody tr { transition: background-color .15s ease; }
+table tbody tr:nth-child(even) { background-color: rgba(148, 163, 184, .06); }
+table td, table th { vertical-align: middle; }
+
+/* tidy scrollbars (also horizontal table scroll) */
+* { scrollbar-width: thin; scrollbar-color: #38bdf8 transparent; }
+.custom-scrollbar::-webkit-scrollbar-track { background: transparent; }
+.custom-scrollbar::-webkit-scrollbar-thumb:hover { background-color: #0ea5e9; }
+
+/* navigation: underline grows in */
+.nav-link { position: relative; }
+.nav-link:not(.nav-link-active):hover { color: #0ea5e9; border-bottom-color: rgba(14, 165, 233, .4); }
+
+/* pages fade in softly when you switch views */
+main > section:not(.hidden), main > div[id^="view-"]:not(.hidden) { animation: uiFadeIn .35s var(--ui-ease) both; }
+@keyframes uiFadeIn { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
+
+/* pop-ups and toasts */
+[id*="odal"]:not(.hidden) > div { animation: uiPop .25s var(--ui-ease) both; }
+@keyframes uiPop { from { opacity: 0; transform: scale(.96) translateY(6px); } to { opacity: 1; transform: none; } }
+[id*="oast"] { box-shadow: 0 12px 32px -10px rgba(15, 23, 42, .45); border-radius: var(--ui-radius); }
+
+/* bigger touch targets on phones */
+@media (max-width: 640px) {
+    button, .nav-link, select, input:not([type="checkbox"]):not([type="radio"]) { min-height: 2.5rem; }
+    main { padding-inline: .75rem; }
+}
+
+/* respect people who turn animations off */
+@media (prefers-reduced-motion: reduce) {
+    html { scroll-behavior: auto; }
+    *, *::before, *::after { animation-duration: .01ms !important; transition-duration: .01ms !important; }
+}
+
+
+/* ================= COLOR + MOTION LAYER ================= */
+:root {
+    --c-sky: #0ea5e9; --c-cyan: #22d3ee; --c-indigo: #6366f1; --c-emerald: #10b981;
+    --grad-primary: linear-gradient(135deg, #0284c7 0%, #0ea5e9 55%, #22d3ee 100%);
+    --grad-success: linear-gradient(135deg, #059669 0%, #10b981 60%, #34d399 100%);
+    --grad-danger: linear-gradient(135deg, #dc2626 0%, #f43f5e 100%);
+}
+
+/* ---- colors: gradient buttons (keeps the same Tailwind classes, just richer) ---- */
+button[class*="bg-sky-5"], button[class*="bg-sky-6"], a[class*="bg-sky-5"] {
+    background-image: var(--grad-primary);
+    background-size: 160% 100%; background-position: 0 0;
+    border-color: transparent;
+    transition: background-position .4s var(--ui-ease), box-shadow .2s var(--ui-ease), transform .15s var(--ui-ease);
+}
+button[class*="bg-sky-5"]:hover, button[class*="bg-sky-6"]:hover, a[class*="bg-sky-5"]:hover { background-position: 100% 0; }
+
+button[class*="bg-emerald-6"], label[class*="bg-emerald-6"], button[class*="bg-green-6"] {
+    background-image: var(--grad-success);
+    background-size: 160% 100%; background-position: 0 0;
+    transition: background-position .4s var(--ui-ease), box-shadow .2s var(--ui-ease), transform .15s var(--ui-ease);
+}
+button[class*="bg-emerald-6"]:hover, label[class*="bg-emerald-6"]:hover { background-position: 100% 0; }
+
+button[class*="bg-red-5"], button[class*="bg-red-6"] { background-image: var(--grad-danger); }
+
+/* shine sweep across main buttons on hover */
+button[class*="bg-sky-5"], button[class*="bg-emerald-6"], label[class*="bg-emerald-6"] { position: relative; overflow: hidden; }
+button[class*="bg-sky-5"]::after, button[class*="bg-emerald-6"]::after, label[class*="bg-emerald-6"]::after {
+    content: ""; position: absolute; inset: 0; pointer-events: none;
+    background: linear-gradient(110deg, transparent 35%, rgba(255, 255, 255, .35) 50%, transparent 65%);
+    transform: translateX(-120%);
+}
+button[class*="bg-sky-5"]:hover::after, button[class*="bg-emerald-6"]:hover::after, label[class*="bg-emerald-6"]:hover::after {
+    transform: translateX(120%); transition: transform .7s var(--ui-ease);
+}
+
+/* ---- colors: dark mode gets deeper, bluer surfaces with a cyan glow on cards ---- */
+.dark body { background-color: #050b18; }
+.dark main [class*="rounded-2xl"][class*="border"] {
+    background-image: linear-gradient(180deg, rgba(56, 189, 248, .05), transparent 40%);
+    border-color: rgba(56, 189, 248, .14);
+}
+.dark table thead th { background-color: rgba(15, 30, 55, .92); color: #cbd5e1; }
+.dark table tbody tr:hover { background-color: rgba(56, 189, 248, .08); }
+table tbody tr:hover { background-color: rgba(14, 165, 233, .07); }
+
+/* ---- colors: status badges get a soft tint + ring ---- */
+[class*="rounded-full"][class*="bg-emerald-1"] { box-shadow: inset 0 0 0 1px rgba(16, 185, 129, .35); }
+[class*="rounded-full"][class*="bg-amber-1"]   { box-shadow: inset 0 0 0 1px rgba(245, 158, 11, .35); }
+[class*="rounded-full"][class*="bg-red-1"]     { box-shadow: inset 0 0 0 1px rgba(239, 68, 68, .35); }
+[class*="rounded-full"][class*="bg-sky-1"]     { box-shadow: inset 0 0 0 1px rgba(14, 165, 233, .35); }
+[class*="rounded-full"][class*="bg-purple-1"]  { box-shadow: inset 0 0 0 1px rgba(168, 85, 247, .35); }
+
+/* page headings: gradient text */
+main h1 {
+    background: linear-gradient(90deg, #0284c7, #22d3ee 60%, #6366f1);
+    -webkit-background-clip: text; background-clip: text; color: transparent;
+    background-size: 200% 100%; animation: uiTitleFlow 8s ease-in-out infinite alternate;
+}
+.dark main h1 { background-image: linear-gradient(90deg, #7dd3fc, #22d3ee 55%, #a5b4fc); }
+@keyframes uiTitleFlow { to { background-position: 100% 0; } }
+
+/* ---- motion: table rows and cards slide in one after another ---- */
+table tbody tr { animation: uiRowIn .4s var(--ui-ease) both; }
+table tbody tr:nth-child(1) { animation-delay: .02s; } table tbody tr:nth-child(2) { animation-delay: .06s; }
+table tbody tr:nth-child(3) { animation-delay: .10s; } table tbody tr:nth-child(4) { animation-delay: .14s; }
+table tbody tr:nth-child(5) { animation-delay: .18s; } table tbody tr:nth-child(6) { animation-delay: .22s; }
+table tbody tr:nth-child(n+7) { animation-delay: .26s; }
+@keyframes uiRowIn { from { opacity: 0; transform: translateX(-14px); } to { opacity: 1; transform: none; } }
+[dir="rtl"] table tbody tr { animation-name: uiRowInRtl; }
+@keyframes uiRowInRtl { from { opacity: 0; transform: translateX(14px); } to { opacity: 1; transform: none; } }
+
+.dash-counter, .dash-card, .product-card, .service-card { animation: uiCardIn .5s var(--ui-ease) both; }
+.dash-counter:nth-child(2), .dash-card:nth-child(2) { animation-delay: .06s; }
+.dash-counter:nth-child(3), .dash-card:nth-child(3) { animation-delay: .12s; }
+.dash-counter:nth-child(4), .dash-card:nth-child(4) { animation-delay: .18s; }
+.dash-counter:nth-child(n+5), .dash-card:nth-child(n+5) { animation-delay: .24s; }
+@keyframes uiCardIn { from { opacity: 0; transform: translateY(14px) scale(.98); } to { opacity: 1; transform: none; } }
+
+/* ---- motion: icons wiggle a little on hover, inputs/labels respond ---- */
+button:hover > i, label:hover > i, .nav-link:hover i { animation: uiIconHop .45s var(--ui-ease); }
+@keyframes uiIconHop { 40% { transform: translateY(-3px) rotate(-8deg) scale(1.15); } 100% { transform: none; } }
+
+/* ---- motion: delete / danger buttons shake gently to warn ---- */
+button[title*="elete"]:hover, button[title*="حذف"]:hover { animation: uiShake .35s ease; }
+@keyframes uiShake { 25% { transform: translateX(-2px) rotate(-3deg); } 75% { transform: translateX(2px) rotate(3deg); } }
+
+/* ---- motion: "Late" / alert badges pulse so they get noticed ---- */
+[class*="bg-red-"][class*="rounded-full"] { animation: uiBadgePulse 2s ease-in-out infinite; }
+@keyframes uiBadgePulse { 0%, 100% { box-shadow: 0 0 0 0 rgba(239, 68, 68, .45); } 50% { box-shadow: 0 0 0 6px rgba(239, 68, 68, 0); } }
+
+/* ---- motion: loading skeleton shimmer (use class "ui-skeleton" on any block) ---- */
+.ui-skeleton { background: linear-gradient(90deg, rgba(148,163,184,.15) 25%, rgba(148,163,184,.3) 50%, rgba(148,163,184,.15) 75%); background-size: 200% 100%; animation: uiShimmer 1.4s linear infinite; border-radius: .75rem; }
+@keyframes uiShimmer { to { background-position: -200% 0; } }
+
+@media (prefers-reduced-motion: reduce) {
+    main h1, table tbody tr, .dash-counter, .dash-card, button:hover > i, label:hover > i,
+    [class*="bg-red-"][class*="rounded-full"], .ui-skeleton { animation: none !important; }
+}

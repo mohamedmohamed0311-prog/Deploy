@@ -6481,6 +6481,61 @@ function saveImportLedger(items) {
     localStorage.setItem(IMPORT_LEDGER_KEY, JSON.stringify(items));
 }
 
+// ---- One shared "already known" check for BOTH Excel imports (Arabi page + Customer Log) ----
+// A row is known if it is on this page, in the dashboard, in a customer folder, in orders,
+// or was ever imported (the ledger remembers it even after the row was deleted).
+function importContentKey(name, address, issue) {
+    return [name, address, issue].map(normalizeIntakeText).join('|');
+}
+function importRowSeenIds(r) {
+    // ledger ids that mean "this row was already read"
+    return r.orderId
+        ? ['seen:id:' + normalizeIntakeText(r.orderId)]
+        : ['seen:content:' + importContentKey(r.name, r.address, r.fix || r.issue)];
+}
+function buildKnownImportRows() {
+    const ids = new Set();
+    const content = new Set();
+    const addId = v => { const n = normalizeIntakeText(v || ''); if (n) ids.add(n); };
+    state.orders.forEach(o => { addId(o.id); addId(o.arabiOrderId); });
+    state.tasks.forEach(t => {
+        addId(t.id); addId(t.orderId); addId(t.arabiOrderId); addId(t.importedOrderId);
+        if ((t.source === 'arabi' || t.source === 'sheet') && !t.parentTaskId) {
+            content.add(importContentKey(t.customerName, t.arabiAddress !== undefined ? t.arabiAddress : t.address, t.fix));
+        }
+    });
+    loadCustomerFolders().forEach(f => (f.history || []).forEach(h => {
+        if (h.issue) content.add(importContentKey(f.name, h.address, h.issue));
+    }));
+    loadImportLedger().forEach(i => {
+        if (i.id.startsWith('seen:id:')) ids.add(i.id.slice(8));
+        else if (i.id.startsWith('seen:content:')) content.add(i.id.slice(13));
+        else if (i.id.startsWith('arabi:id:') || i.id.startsWith('intake:id:')) ids.add(i.id.slice(i.id.indexOf(':id:') + 4));
+    });
+    return {
+        isKnown(r) {
+            if (r.orderId) return ids.has(normalizeIntakeText(r.orderId));
+            return content.has(importContentKey(r.name, r.address, r.fix || r.issue));
+        },
+        add(r) {
+            if (r.orderId) ids.add(normalizeIntakeText(r.orderId));
+            else content.add(importContentKey(r.name, r.address, r.fix || r.issue));
+        }
+    };
+}
+// Remember rows that are being deleted so a re-upload does not bring them back.
+function rememberDeletedImportTasks(tasks) {
+    const ledger = loadImportLedger();
+    const have = new Set(ledger.map(i => i.id));
+    const add = [];
+    tasks.forEach(t => {
+        if (t.source !== 'arabi' && t.source !== 'sheet') return;
+        const r = { orderId: t.arabiOrderId || t.importedOrderId || '', name: t.customerName, address: t.arabiAddress !== undefined ? t.arabiAddress : t.address, fix: t.fix };
+        importRowSeenIds(r).forEach(id => { if (!have.has(id)) { have.add(id); add.push({ id }); } });
+    });
+    if (add.length) saveImportLedger(ledger.concat(add));
+}
+
 // Arabi Extraction (page, Excel import, templates, delete) is for the admin AND Customer Services.
 function canUseArabi() {
     return !!state.currentUser && (isTopAdmin(state.currentUser.role) || state.currentUser.role === 'hr');
@@ -6550,6 +6605,7 @@ function importCustomerRows(rows, fileName) {
     const ledger = loadImportLedger();
     ledger.forEach(i => { if (i.id.startsWith('intake:')) knownRows.add(i.id.slice(7)); });
     const newLedger = [];
+    const known = buildKnownImportRows();
     const usedIds = new Set(state.tasks.map(t => t.id));
     const knownOrderIds = new Set(state.orders.map(o => normalizeIntakeText(o.id)));
     state.tasks.filter(t => t.source === 'arabi' && t.arabiOrderId).forEach(t => knownOrderIds.add(normalizeIntakeText(t.arabiOrderId)));
@@ -6560,9 +6616,12 @@ function importCustomerRows(rows, fileName) {
     rows.forEach(r => {
         if (!r.issue || !(r.name || r.phone)) { result.invalid++; return; }
         const rowKey = intakeRowKey(r);
-        if (knownRows.has(rowKey) || (r.orderId && knownOrderIds.has(normalizeIntakeText(r.orderId)))) { result.repeated++; return; } // already imported before
+        const asRow = { orderId: r.orderId, name: r.name, address: r.address, fix: r.issue };
+        if (knownRows.has(rowKey) || known.isKnown(asRow) || (r.orderId && knownOrderIds.has(normalizeIntakeText(r.orderId)))) { result.repeated++; return; } // already imported before
         knownRows.add(rowKey);
+        known.add(asRow);
         newLedger.push({ id: 'intake:' + rowKey });
+        importRowSeenIds(asRow).forEach(id => newLedger.push({ id }));
 
         const key = intakeFolderKey(r);
         let folder = state.customerFolders.find(f => f.key === key);
@@ -8216,6 +8275,7 @@ async function handleArabiFile(input) {
     folders.forEach(f => (f.history || []).forEach(h => {
         if (h.file === 'Arabi Sheet') existing.add(arabiKey({ name: f.name, address: h.address, fix: h.issue }));
     }));
+    const known = buildKnownImportRows();
     const usedIds = new Set(state.tasks.map(t => t.id));
     const batch = Date.now();
     const now = new Date();
@@ -8227,12 +8287,14 @@ async function handleArabiFile(input) {
         const key = arabiKey(r);
         // The combined Excel export also includes regular customer orders. Never
         // re-create those as Arabi jobs when that file is uploaded.
-        if (existing.has(key) || ledgerSeen.has(key) || (r.orderId && existingOrders.has(normalizeIntakeText(r.orderId)))) {
+        if (existing.has(key) || ledgerSeen.has(key) || known.isKnown(r) || (r.orderId && existingOrders.has(normalizeIntakeText(r.orderId)))) {
             duplicates++;
             return; // Re-upload NEVER overwrites or resets an existing task.
         }
         existing.add(key);
+        known.add(r);
         newLedger.push({ id: 'arabi:' + key });
+        importRowSeenIds(r).forEach(id => newLedger.push({ id }));
         let id = createDateBasedId('TSK');
         while (usedIds.has(id)) id = createDateBasedId('TSK');
         usedIds.add(id);
@@ -8282,6 +8344,7 @@ function getArabiTasks() {
 
 function deleteArabiRow(id) {
     if (!canUseArabi()) return;
+    rememberDeletedImportTasks(state.tasks.filter(t => t.id === id));
     state.tasks = state.tasks.filter(t => t.id !== id && t.parentTaskId !== id);
     saveState();
     renderArabiPage();
@@ -8291,6 +8354,7 @@ function deleteArabiRow(id) {
 function clearArabiRows() {
     if (!canUseArabi()) return;
     if (!confirm(L('Remove ALL Arabi rows and their tasks?', 'حذف كل صفوف عربي ومهامها؟'))) return;
+    rememberDeletedImportTasks(state.tasks.filter(t => t.source === 'arabi'));
     state.tasks = state.tasks.filter(t => t.source !== 'arabi');
     saveState();
     arabiLastResult = null;
