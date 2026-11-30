@@ -6482,16 +6482,10 @@ function saveImportLedger(items) {
 }
 
 // ---- One shared "already known" check for BOTH Excel imports (Arabi page + Customer Log) ----
-// A row is known if it is on this page, in the dashboard, in a customer folder, in orders,
-// or was ever imported (the ledger remembers it even after the row was deleted).
+// A row is known only if it exists RIGHT NOW: on this page, in the dashboard tasks, or in orders.
+// A row that was deleted is NOT remembered, so it can be uploaded again.
 function importContentKey(name, address, issue) {
     return [name, address, issue].map(normalizeIntakeText).join('|');
-}
-function importRowSeenIds(r) {
-    // ledger ids that mean "this row was already read"
-    return r.orderId
-        ? ['seen:id:' + normalizeIntakeText(r.orderId)]
-        : ['seen:content:' + importContentKey(r.name, r.address, r.fix || r.issue)];
 }
 function buildKnownImportRows() {
     const ids = new Set();
@@ -6504,14 +6498,6 @@ function buildKnownImportRows() {
             content.add(importContentKey(t.customerName, t.arabiAddress !== undefined ? t.arabiAddress : t.address, t.fix));
         }
     });
-    loadCustomerFolders().forEach(f => (f.history || []).forEach(h => {
-        if (h.issue) content.add(importContentKey(f.name, h.address, h.issue));
-    }));
-    loadImportLedger().forEach(i => {
-        if (i.id.startsWith('seen:id:')) ids.add(i.id.slice(8));
-        else if (i.id.startsWith('seen:content:')) content.add(i.id.slice(13));
-        else if (i.id.startsWith('arabi:id:') || i.id.startsWith('intake:id:')) ids.add(i.id.slice(i.id.indexOf(':id:') + 4));
-    });
     return {
         isKnown(r) {
             if (r.orderId) return ids.has(normalizeIntakeText(r.orderId));
@@ -6522,18 +6508,6 @@ function buildKnownImportRows() {
             else content.add(importContentKey(r.name, r.address, r.fix || r.issue));
         }
     };
-}
-// Remember rows that are being deleted so a re-upload does not bring them back.
-function rememberDeletedImportTasks(tasks) {
-    const ledger = loadImportLedger();
-    const have = new Set(ledger.map(i => i.id));
-    const add = [];
-    tasks.forEach(t => {
-        if (t.source !== 'arabi' && t.source !== 'sheet') return;
-        const r = { orderId: t.arabiOrderId || t.importedOrderId || '', name: t.customerName, address: t.arabiAddress !== undefined ? t.arabiAddress : t.address, fix: t.fix };
-        importRowSeenIds(r).forEach(id => { if (!have.has(id)) { have.add(id); add.push({ id }); } });
-    });
-    if (add.length) saveImportLedger(ledger.concat(add));
 }
 
 // Arabi Extraction (page, Excel import, templates, delete) is for the admin AND Customer Services.
@@ -6621,7 +6595,6 @@ function importCustomerRows(rows, fileName) {
         knownRows.add(rowKey);
         known.add(asRow);
         newLedger.push({ id: 'intake:' + rowKey });
-        importRowSeenIds(asRow).forEach(id => newLedger.push({ id }));
 
         const key = intakeFolderKey(r);
         let folder = state.customerFolders.find(f => f.key === key);
@@ -8269,12 +8242,8 @@ async function handleArabiFile(input) {
     // Match it too: do not treat an already exported legacy request as a new job.
     state.tasks.filter(t => t.source === 'arabi').forEach(t => existingOrders.add(normalizeIntakeText(t.id || '')));
     const ledger = loadImportLedger();
-    const ledgerSeen = new Set(ledger.filter(i => i.id.startsWith('arabi:')).map(i => i.id.slice(6)));
     const newLedger = [];
     const folders = loadCustomerFolders();
-    folders.forEach(f => (f.history || []).forEach(h => {
-        if (h.file === 'Arabi Sheet') existing.add(arabiKey({ name: f.name, address: h.address, fix: h.issue }));
-    }));
     const known = buildKnownImportRows();
     const usedIds = new Set(state.tasks.map(t => t.id));
     const batch = Date.now();
@@ -8287,14 +8256,13 @@ async function handleArabiFile(input) {
         const key = arabiKey(r);
         // The combined Excel export also includes regular customer orders. Never
         // re-create those as Arabi jobs when that file is uploaded.
-        if (existing.has(key) || ledgerSeen.has(key) || known.isKnown(r) || (r.orderId && existingOrders.has(normalizeIntakeText(r.orderId)))) {
+        if (existing.has(key) || known.isKnown(r) || (r.orderId && existingOrders.has(normalizeIntakeText(r.orderId)))) {
             duplicates++;
             return; // Re-upload NEVER overwrites or resets an existing task.
         }
         existing.add(key);
         known.add(r);
         newLedger.push({ id: 'arabi:' + key });
-        importRowSeenIds(r).forEach(id => newLedger.push({ id }));
         let id = createDateBasedId('TSK');
         while (usedIds.has(id)) id = createDateBasedId('TSK');
         usedIds.add(id);
@@ -8344,7 +8312,6 @@ function getArabiTasks() {
 
 function deleteArabiRow(id) {
     if (!canUseArabi()) return;
-    rememberDeletedImportTasks(state.tasks.filter(t => t.id === id));
     state.tasks = state.tasks.filter(t => t.id !== id && t.parentTaskId !== id);
     saveState();
     renderArabiPage();
@@ -8354,7 +8321,6 @@ function deleteArabiRow(id) {
 function clearArabiRows() {
     if (!canUseArabi()) return;
     if (!confirm(L('Remove ALL Arabi rows and their tasks?', 'حذف كل صفوف عربي ومهامها؟'))) return;
-    rememberDeletedImportTasks(state.tasks.filter(t => t.source === 'arabi'));
     state.tasks = state.tasks.filter(t => t.source !== 'arabi');
     saveState();
     arabiLastResult = null;

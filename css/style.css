@@ -1196,9 +1196,9 @@ button, label[class*="cursor-pointer"], a[class*="rounded"] {
 }
 button:not(:disabled):active, label[class*="cursor-pointer"]:active { transform: scale(.97); }
 button:disabled { opacity: .55; cursor: not-allowed; }
-button[class*="bg-sky-5"]:not(:disabled):hover,
-button[class*="bg-emerald-"]:not(:disabled):hover,
-label[class*="bg-emerald-"]:hover { box-shadow: var(--ui-shadow-hover); transform: translateY(-1px); }
+button[class~="bg-sky-500"]:not(:disabled):hover,
+button[class~="bg-emerald-600"]:not(:disabled):hover,
+label[class~="bg-emerald-600"]:hover { box-shadow: var(--ui-shadow-hover); transform: translateY(-1px); }
 
 /* form fields */
 input:not([type="checkbox"]):not([type="radio"]):not([type="file"]), select, textarea {
@@ -1270,31 +1270,31 @@ main > section:not(.hidden), main > div[id^="view-"]:not(.hidden) { animation: u
 }
 
 /* ---- colors: gradient buttons (keeps the same Tailwind classes, just richer) ---- */
-button[class*="bg-sky-5"], button[class*="bg-sky-6"], a[class*="bg-sky-5"] {
+button[class~="bg-sky-500"], button[class~="bg-sky-600"], a[class~="bg-sky-500"] {
     background-image: var(--grad-primary);
     background-size: 160% 100%; background-position: 0 0;
     border-color: transparent;
     transition: background-position .4s var(--ui-ease), box-shadow .2s var(--ui-ease), transform .15s var(--ui-ease);
 }
-button[class*="bg-sky-5"]:hover, button[class*="bg-sky-6"]:hover, a[class*="bg-sky-5"]:hover { background-position: 100% 0; }
+button[class~="bg-sky-500"]:hover, button[class~="bg-sky-600"]:hover, a[class~="bg-sky-500"]:hover { background-position: 100% 0; }
 
-button[class*="bg-emerald-6"], label[class*="bg-emerald-6"], button[class*="bg-green-6"] {
+button[class~="bg-emerald-600"], label[class~="bg-emerald-600"], button[class~="bg-green-600"] {
     background-image: var(--grad-success);
     background-size: 160% 100%; background-position: 0 0;
     transition: background-position .4s var(--ui-ease), box-shadow .2s var(--ui-ease), transform .15s var(--ui-ease);
 }
-button[class*="bg-emerald-6"]:hover, label[class*="bg-emerald-6"]:hover { background-position: 100% 0; }
+button[class~="bg-emerald-600"]:hover, label[class~="bg-emerald-600"]:hover { background-position: 100% 0; }
 
-button[class*="bg-red-5"], button[class*="bg-red-6"] { background-image: var(--grad-danger); }
+button[class~="bg-red-500"], button[class~="bg-red-600"] { background-image: var(--grad-danger); }
 
 /* shine sweep across main buttons on hover */
-button[class*="bg-sky-5"], button[class*="bg-emerald-6"], label[class*="bg-emerald-6"] { position: relative; overflow: hidden; }
-button[class*="bg-sky-5"]::after, button[class*="bg-emerald-6"]::after, label[class*="bg-emerald-6"]::after {
+button[class~="bg-sky-500"], button[class~="bg-emerald-600"], label[class~="bg-emerald-600"] { position: relative; overflow: hidden; }
+button[class~="bg-sky-500"]::after, button[class~="bg-emerald-600"]::after, label[class~="bg-emerald-600"]::after {
     content: ""; position: absolute; inset: 0; pointer-events: none;
     background: linear-gradient(110deg, transparent 35%, rgba(255, 255, 255, .35) 50%, transparent 65%);
     transform: translateX(-120%);
 }
-button[class*="bg-sky-5"]:hover::after, button[class*="bg-emerald-6"]:hover::after, label[class*="bg-emerald-6"]:hover::after {
+button[class~="bg-sky-500"]:hover::after, button[class~="bg-emerald-600"]:hover::after, label[class~="bg-emerald-600"]:hover::after {
     transform: translateX(120%); transition: transform .7s var(--ui-ease);
 }
 
@@ -1309,11 +1309,11 @@ button[class*="bg-sky-5"]:hover::after, button[class*="bg-emerald-6"]:hover::aft
 table tbody tr:hover { background-color: rgba(14, 165, 233, .07); }
 
 /* ---- colors: status badges get a soft tint + ring ---- */
-[class*="rounded-full"][class*="bg-emerald-1"] { box-shadow: inset 0 0 0 1px rgba(16, 185, 129, .35); }
-[class*="rounded-full"][class*="bg-amber-1"]   { box-shadow: inset 0 0 0 1px rgba(245, 158, 11, .35); }
-[class*="rounded-full"][class*="bg-red-1"]     { box-shadow: inset 0 0 0 1px rgba(239, 68, 68, .35); }
-[class*="rounded-full"][class*="bg-sky-1"]     { box-shadow: inset 0 0 0 1px rgba(14, 165, 233, .35); }
-[class*="rounded-full"][class*="bg-purple-1"]  { box-shadow: inset 0 0 0 1px rgba(168, 85, 247, .35); }
+[class*="rounded-full"][class~="bg-emerald-100"] { box-shadow: inset 0 0 0 1px rgba(16, 185, 129, .35); }
+[class*="rounded-full"][class~="bg-amber-100"]   { box-shadow: inset 0 0 0 1px rgba(245, 158, 11, .35); }
+[class*="rounded-full"][class~="bg-red-100"]     { box-shadow: inset 0 0 0 1px rgba(239, 68, 68, .35); }
+[class*="rounded-full"][class~="bg-sky-100"]     { box-shadow: inset 0 0 0 1px rgba(14, 165, 233, .35); }
+[class*="rounded-full"][class~="bg-purple-100"]  { box-shadow: inset 0 0 0 1px rgba(168, 85, 247, .35); }
 
 /* page headings: gradient text */
 main h1 {
@@ -1350,7 +1350,7 @@ button[title*="elete"]:hover, button[title*="حذف"]:hover { animation: uiShake
 @keyframes uiShake { 25% { transform: translateX(-2px) rotate(-3deg); } 75% { transform: translateX(2px) rotate(3deg); } }
 
 /* ---- motion: "Late" / alert badges pulse so they get noticed ---- */
-[class*="bg-red-"][class*="rounded-full"] { animation: uiBadgePulse 2s ease-in-out infinite; }
+[class~="bg-red-100"][class*="rounded-full"] { animation: uiBadgePulse 2s ease-in-out infinite; }
 @keyframes uiBadgePulse { 0%, 100% { box-shadow: 0 0 0 0 rgba(239, 68, 68, .45); } 50% { box-shadow: 0 0 0 6px rgba(239, 68, 68, 0); } }
 
 /* ---- motion: loading skeleton shimmer (use class "ui-skeleton" on any block) ---- */
@@ -1359,5 +1359,79 @@ button[title*="elete"]:hover, button[title*="حذف"]:hover { animation: uiShake
 
 @media (prefers-reduced-motion: reduce) {
     main h1, table tbody tr, .dash-counter, .dash-card, button:hover > i, label:hover > i,
-    [class*="bg-red-"][class*="rounded-full"], .ui-skeleton { animation: none !important; }
+    [class~="bg-red-100"][class*="rounded-full"], .ui-skeleton { animation: none !important; }
+}
+
+
+/* ================= V3: fixes + stronger colors and motion ================= */
+
+/* delete buttons: soft ghost style, fill red only on hover (fixes the solid red blocks) */
+button[title*="elete"], button[title*="حذف"] {
+    background-image: none; background-color: rgba(239, 68, 68, .10); color: #ef4444;
+    border: 1px solid rgba(239, 68, 68, .28); border-radius: .6rem;
+}
+button[title*="elete"]:hover, button[title*="حذف"]:hover {
+    background-color: #ef4444; color: #fff; border-color: #ef4444;
+    box-shadow: 0 8px 18px -8px rgba(239, 68, 68, .7);
+}
+/* "Clear all" and other outlined danger buttons keep readable text */
+button[class*="text-red-500"][class*="font-bold"] { background-color: rgba(239, 68, 68, .10); border: 1px solid rgba(239, 68, 68, .3); }
+button[class*="text-red-500"][class*="font-bold"]:hover { background-color: #ef4444; color: #fff; }
+
+/* status badges: readable colors + live dot */
+span[class*="rounded-full"][class~="text-slate-500"] {
+    background: rgba(14, 165, 233, .16); color: #38bdf8; box-shadow: inset 0 0 0 1px rgba(56, 189, 248, .4);
+}
+span[class*="rounded-full"][class~="text-slate-500"]::before,
+span[class*="rounded-full"][class~="text-amber-700"]::before,
+span[class*="rounded-full"][class~="text-emerald-700"]::before {
+    content: ""; display: inline-block; width: 6px; height: 6px; border-radius: 50%;
+    margin-inline-end: 6px; vertical-align: middle; background: currentColor;
+    animation: uiDot 1.6s ease-in-out infinite;
+}
+span[class*="rounded-full"][class~="text-emerald-700"]::before { animation: none; }
+@keyframes uiDot { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: .35; transform: scale(1.5); } }
+
+/* table header: colored band with a glowing underline */
+table thead tr { background: linear-gradient(90deg, rgba(14, 165, 233, .18), rgba(99, 102, 241, .14)) !important; }
+table thead th { color: #7dd3fc !important; border-bottom: 2px solid rgba(34, 211, 238, .45); }
+html:not(.dark) table thead th { color: #0369a1 !important; }
+
+/* rows: accent bar + soft lift on hover */
+table tbody tr { transition: background-color .2s ease, transform .2s var(--ui-ease), box-shadow .2s ease; }
+table tbody tr:hover { transform: translateX(-3px); box-shadow: 0 6px 18px -10px rgba(14, 165, 233, .6); }
+[dir="rtl"] table tbody tr:hover { transform: translateX(3px); }
+table tbody tr:hover td:first-child { box-shadow: inset 3px 0 0 #22d3ee; }
+[dir="rtl"] table tbody tr:hover td:first-child { box-shadow: none; }
+[dir="rtl"] table tbody tr:hover td:last-child { box-shadow: inset -3px 0 0 #22d3ee; }
+
+/* stronger entrance for rows (longer stagger, bigger slide) */
+@keyframes uiRowIn { from { opacity: 0; transform: translateX(-34px) scale(.98); } to { opacity: 1; transform: none; } }
+@keyframes uiRowInRtl { from { opacity: 0; transform: translateX(34px) scale(.98); } to { opacity: 1; transform: none; } }
+table tbody tr { animation-duration: .6s; }
+table tbody tr:nth-child(7)  { animation-delay: .26s; } table tbody tr:nth-child(8)  { animation-delay: .30s; }
+table tbody tr:nth-child(9)  { animation-delay: .34s; } table tbody tr:nth-child(10) { animation-delay: .38s; }
+table tbody tr:nth-child(11) { animation-delay: .42s; } table tbody tr:nth-child(12) { animation-delay: .46s; }
+table tbody tr:nth-child(n+13) { animation-delay: .5s; }
+
+/* main action buttons breathe so people see where to click */
+label[class~="bg-emerald-600"], button[class~="bg-emerald-600"] { animation: uiCta 2.6s ease-in-out infinite; }
+@keyframes uiCta { 0%, 100% { box-shadow: 0 0 0 0 rgba(16, 185, 129, .5); } 50% { box-shadow: 0 0 0 9px rgba(16, 185, 129, 0); } }
+
+/* cards: slow living glow on the border */
+main [class*="rounded-2xl"][class*="border"] { animation: uiGlow 6s ease-in-out infinite; }
+@keyframes uiGlow {
+    0%, 100% { border-color: rgba(56, 189, 248, .14); }
+    50% { border-color: rgba(34, 211, 238, .45); box-shadow: 0 0 26px -10px rgba(34, 211, 238, .55); }
+}
+
+/* logo and header icons float/spin lightly */
+#siteHeader img, #siteHeader [class*="rounded-xl"] > i.fa-snowflake { animation: uiFloat 4s ease-in-out infinite; }
+@keyframes uiFloat { 50% { transform: translateY(-3px) rotate(6deg); } }
+#siteHeader .fa-snowflake { animation: uiSpin 14s linear infinite; }
+@keyframes uiSpin { to { transform: rotate(360deg); } }
+
+@media (prefers-reduced-motion: reduce) {
+    label[class~="bg-emerald-600"], button[class~="bg-emerald-600"], main [class*="rounded-2xl"][class*="border"],
+    #siteHeader img, #siteHeader .fa-snowflake, span[class*="rounded-full"]::before { animation: none !important; }
 }
