@@ -1435,3 +1435,33 @@ main [class*="rounded-2xl"][class*="border"] { animation: uiGlow 6s ease-in-out 
     label[class~="bg-emerald-600"], button[class~="bg-emerald-600"], main [class*="rounded-2xl"][class*="border"],
     #siteHeader img, #siteHeader .fa-snowflake, span[class*="rounded-full"]::before { animation: none !important; }
 }
+
+
+/* ================= DASHBOARD: animated background (aurora + moving grid) + area-code counter ================= */
+body:has(#view-admin-dashboard:not(.hidden)) #ambientBg::before {
+    content: ""; position: absolute; inset: -25%; z-index: 0; will-change: transform;
+    background: conic-gradient(from 0deg at 50% 50%, rgba(56,189,248,.20), rgba(129,140,248,.15), rgba(34,211,238,.20), rgba(14,165,233,.12), rgba(56,189,248,.20));
+    filter: blur(80px); animation: dashAurora 45s linear infinite;
+}
+body:has(#view-admin-dashboard:not(.hidden)) #ambientBg::after {
+    content: ""; position: absolute; inset: 0; z-index: 0;
+    background-image: linear-gradient(rgba(14,165,233,.09) 1px, transparent 1px), linear-gradient(90deg, rgba(14,165,233,.09) 1px, transparent 1px);
+    background-size: 56px 56px;
+    -webkit-mask-image: radial-gradient(ellipse at 50% 25%, #000 0%, transparent 75%);
+    mask-image: radial-gradient(ellipse at 50% 25%, #000 0%, transparent 75%);
+    animation: dashGrid 14s linear infinite;
+}
+.dark body:has(#view-admin-dashboard:not(.hidden)) #ambientBg::before { opacity: .75; }
+.dark body:has(#view-admin-dashboard:not(.hidden)) #ambientBg::after {
+    background-image: linear-gradient(rgba(125,211,252,.10) 1px, transparent 1px), linear-gradient(90deg, rgba(125,211,252,.10) 1px, transparent 1px);
+}
+@keyframes dashAurora { to { transform: rotate(360deg); } }
+@keyframes dashGrid { to { background-position: 56px 56px, 56px 56px; } }
+
+.dash-area-counter:hover { transform: none; }
+.area-count-num { min-width: 3ch; text-align: center; animation: areaPop .45s cubic-bezier(.2,.9,.3,1.4); }
+@keyframes areaPop { from { transform: scale(.6); opacity: 0; } to { transform: none; opacity: 1; } }
+@media (prefers-reduced-motion: reduce) {
+    body:has(#view-admin-dashboard:not(.hidden)) #ambientBg::before,
+    body:has(#view-admin-dashboard:not(.hidden)) #ambientBg::after, .area-count-num { animation: none; }
+}

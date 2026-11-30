@@ -822,9 +822,102 @@ function setTaskFilter(key) {
 // What needs a decision right now comes first; the job pipeline (where each job is) sits underneath.
 const TASK_COUNTER_TIERS = [
     { key: 'attention', en: 'Needs attention', ar: 'يحتاج انتباه', icon: 'fa-bell', keys: ['unassigned', 'awaiting', 'late', 'delayed'], cols: 'grid-cols-2 lg:grid-cols-4' },
-    { key: 'pipeline', en: 'Job pipeline', ar: 'مسار الأعمال', icon: 'fa-diagram-project', keys: ['replace', 'workshop', 'withdraw', 'getBack', 'units'], cols: 'grid-cols-2 sm:grid-cols-3 lg:grid-cols-5' }
+    { key: 'pipeline', en: 'Job pipeline', ar: 'مسار الأعمال', icon: 'fa-diagram-project', keys: ['replace', 'workshop', 'withdraw', 'getBack', 'units'], cols: 'grid-cols-2 sm:grid-cols-3 lg:grid-cols-6', extra: 'area' }
 ];
 const TASK_COUNTER_TONES = { unassigned: 'amber', awaiting: 'orange', late: 'red', delayed: 'fuchsia', replace: 'rose', workshop: 'violet', withdraw: 'amber', getBack: 'emerald', units: 'cyan' };
+
+// ---- Orders by area code: mirrors the "Search by: Area code" filter (no separate selector) ----
+const normAreaCode = v => toAsciiDigits(String(v === undefined || v === null ? '' : v)).trim().toLowerCase().replace(/\s+/g, '');
+
+function getAreaCodeJobs() {
+    // one entry per order/job: root tasks (Arabi + sheet imports + repairs) and orders that have no task
+    const roots = state.tasks.filter(t => !t.parentTaskId);
+    const taskOrderIds = new Set(roots.map(t => t.orderId).filter(Boolean));
+    const rows = roots.map(t => {
+        const o = t.orderId ? state.orders.find(x => x.id === t.orderId) : null;
+        return { code: t.areaCode || (o && o.areaCode) || '', done: t.status === 'Done' };
+    });
+    state.orders.forEach(o => {
+        if (!taskOrderIds.has(o.id) && o.areaCode) rows.push({ code: o.areaCode, done: /^(delivered|completed|approved)$/i.test(o.status || '') });
+    });
+    return rows.filter(r => normAreaCode(r.code));
+}
+
+// Same card size as the other counters; shows the count for whatever area code is typed in the search box.
+function renderAreaCodeCard(big) {
+    const { by, term } = getTaskSearchState();
+    const filtering = by === 'area' && !!term;
+    const jobs = getAreaCodeJobs();
+    const list = filtering ? jobs.filter(j => searchFieldMatches([j.code], 'area', term)) : jobs;
+    const done = list.filter(j => j.done).length;
+    const label = filtering ? `${L('Orders in area code', 'الطلبات في كود المنطقة')} ${escapeHtml(term)}` : L('Orders · all area codes', 'الطلبات · كل الأكواد');
+    return `
+        <div data-tone="sky" class="dash-counter dash-area-counter ${big ? 'is-big' : ''} text-start rounded-2xl border ps-5 pe-4 py-4 border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900">
+            <span class="flex items-start justify-between gap-2">
+                <span class="text-[11px] font-bold text-slate-400 uppercase leading-snug">${label}</span>
+                <i class="fa-solid fa-hashtag text-sky-500 text-sm opacity-80"></i>
+            </span>
+            <span class="area-count-num block ${big ? 'text-4xl' : 'text-3xl'} font-extrabold mt-2 ${list.length ? 'text-sky-500' : 'text-slate-300 dark:text-slate-600'}" dir="ltr">${list.length}</span>
+            <span class="block text-[11px] font-bold text-slate-400 mt-1">${L('Open', 'مفتوح')} ${list.length - done} · ${L('Done', 'منجز')} ${done}</span>
+        </div>`;
+}
+
+// ---- Technician workload: active tasks per technician/assistant, so the load can be balanced ----
+function getTechnicianWorkload() {
+    const active = state.tasks.filter(t => t.status !== 'Done');
+    const rows = state.users.filter(u => u.role === 'technician').map(u => {
+        const mine = active.filter(t => isTaskAssignedTo(t, u.username));
+        return {
+            user: u,
+            total: mine.length,
+            waiting: mine.filter(t => t.status === 'Open' && !t.delay).length,
+            progress: mine.filter(t => t.status === 'In Progress').length,
+            late: mine.filter(t => isTaskLate(t)).length,
+            delayed: mine.filter(t => !!getDelayState(t)).length
+        };
+    });
+    rows.sort((x, y) => x.total - y.total || String(x.user.name || x.user.username).localeCompare(String(y.user.name || y.user.username)));
+    return rows;
+}
+
+function renderTechnicianWorkload() {
+    const rows = getTechnicianWorkload();
+    if (!rows.length) return '';
+    const unassigned = state.tasks.filter(t => t.status !== 'Done' && isTaskUnassigned(t)).length;
+    const max = Math.max(1, ...rows.map(r => r.total));
+    const avg = rows.reduce((n, r) => n + r.total, 0) / rows.length;
+    const chip = (n, txt, cls) => n ? `<span class="text-[10px] font-bold ${cls}">${txt} ${n}</span>` : '';
+    return `
+    <div class="space-y-2">
+        <p class="dash-tier-label"><i class="fa-solid fa-scale-balanced"></i>${L('Technician workload', 'حمل العمل على الفنيين')}
+            <span class="ms-2 normal-case font-bold text-slate-400">${L('Unassigned', 'غير معيّن')} ${unassigned} · ${L('Average', 'المتوسط')} ${avg.toFixed(1)}</span></p>
+        <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+            ${rows.map((r, i) => {
+                const tone = r.total === 0 ? 'text-emerald-500' : r.total > avg + 1 ? 'text-red-500' : r.total > avg ? 'text-amber-500' : 'text-sky-500';
+                const bar = r.total === 0 ? 'bg-emerald-500' : r.total > avg + 1 ? 'bg-red-500' : r.total > avg ? 'bg-amber-500' : 'bg-sky-500';
+                const name = escapeHtml(r.user.name || r.user.username);
+                const role = isAssistantUser(r.user) ? L('Assistant', 'مساعد') : L('Technician', 'فني');
+                return `
+                <div class="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 ps-5 pe-4 py-3">
+                    <div class="flex items-center justify-between gap-3">
+                        <div class="min-w-0">
+                            <p class="text-xs font-extrabold truncate">${name}</p>
+                            <p class="text-[10px] text-slate-400 font-bold">${role}${i === 0 ? ' · ' + L('Lightest load', 'الأقل حملاً') : ''}</p>
+                        </div>
+                        <span class="text-3xl font-extrabold ${tone}" dir="ltr">${r.total}</span>
+                    </div>
+                    <div class="h-1.5 rounded-full bg-slate-100 dark:bg-slate-800 mt-2 overflow-hidden"><div class="h-full ${bar} rounded-full" style="width:${Math.round(r.total / max * 100)}%"></div></div>
+                    <div class="flex flex-wrap gap-x-3 mt-2 min-h-[14px]">
+                        ${chip(r.waiting, L('Not accepted', 'لم تُقبل'), 'text-orange-500')}
+                        ${chip(r.progress, L('In progress', 'قيد التنفيذ'), 'text-sky-500')}
+                        ${chip(r.late, L('Late', 'متأخر'), 'text-red-500')}
+                        ${chip(r.delayed, L('Delayed', 'مؤجل'), 'text-fuchsia-500')}
+                    </div>
+                </div>`;
+            }).join('')}
+        </div>
+    </div>`;
+}
 
 function renderTaskCounters() {
     const c = getTaskCounts();
@@ -844,7 +937,7 @@ function renderTaskCounters() {
     return TASK_COUNTER_TIERS.map(tier => `
         <div class="space-y-2">
             <p class="dash-tier-label"><i class="fa-solid ${tier.icon}"></i>${L(tier.en, tier.ar)}</p>
-            <div class="grid ${tier.cols} gap-3">${tier.keys.map(k => card(TASK_COUNTERS.find(d => d.key === k), tier.key === 'attention')).join('')}</div>
+            <div class="grid ${tier.cols} gap-3">${tier.keys.map(k => card(TASK_COUNTERS.find(d => d.key === k), tier.key === 'attention')).join('')}${tier.extra === 'area' ? renderAreaCodeCard(false) : ''}</div>
         </div>`).join('');
 }
 
@@ -6178,6 +6271,8 @@ function renderAdminDashboard() {
         countersBox.classList.toggle('hidden', !canManageTasks);
         if (canManageTasks) countersBox.innerHTML = renderTaskCounters();
     }
+    const workloadBox = document.getElementById('technicianWorkloadBox');
+    if (workloadBox) workloadBox.innerHTML = (isHeadAdmin || canManageTasks) ? renderTechnicianWorkload() : '';
 
     // Search the Task Board by name / phone / area code
     refreshSearchByLabels();
