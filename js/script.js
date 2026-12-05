@@ -798,6 +798,15 @@ const TASK_COUNTERS = [
 ];
 let activeTaskCounter = null; // which counter's list is open below the counters
 
+// Finished Tasks page: which customers to show - all | ours (our own customers) | arabi
+let finishedSourceFilter = 'all';
+function setFinishedSource(key) {
+    finishedSourceFilter = key;
+    const sel = document.getElementById('adminOrderUserFilter');
+    if (sel) sel.value = 'all';          // a customer picked earlier may not belong to the new group
+    renderAdminDashboard();
+}
+
 function getTasksForCounter(key) {
     const def = TASK_COUNTERS.find(d => d.key === key);
     return def ? state.tasks.filter(t => t.status !== 'Done' && def.match(t)) : [];
@@ -1790,11 +1799,14 @@ function systemOrderExcelRow(o) {
 }
 
 function makeSystemOrdersWorkbook(orders, filename, lang) {
+    makeSystemRowsWorkbook(orders.map(systemOrderExcelRow), filename, lang);
+}
+
+function makeSystemRowsWorkbook(rows, filename, lang) {
     if (typeof XLSX === 'undefined') {
         showToast(L('Excel library could not load. Check your internet connection and refresh.', 'تعذر تحميل مكتبة الإكسل. تأكد من الاتصال بالإنترنت وأعد تحميل الصفحة.'), 'error');
         return;
     }
-    const rows = orders.map(systemOrderExcelRow);
     const isAr = lang !== 'en'; // Arabic by default
     const ws = XLSX.utils.aoa_to_sheet([(isAr ? SYSTEM_EXCEL_HEADERS_AR : SYSTEM_EXCEL_HEADERS)].concat(rows));
     ws['!cols'] = SYSTEM_EXCEL_WIDTHS.map(wch => ({ wch }));
@@ -1849,10 +1861,63 @@ function getAllGlobalOrders() {
     return regular.concat(state.tasks.filter(t => t.source === 'arabi' && !t.parentTaskId).map(makeArabiOrder));
 }
 function downloadOrdersExcel() {
-    if (!state.currentUser || !(isTopAdmin(state.currentUser.role) || state.currentUser.role === 'hr')) return;
+    if (!canExportExcel()) return;
     state.orders = JSON.parse(localStorage.getItem('ca_orders')) || state.orders;
     state.tasks = JSON.parse(localStorage.getItem('ca_tasks')) || state.tasks;
     makeSystemOrdersWorkbook(getAllGlobalOrders(), `orders-and-repairs-${getLocalDateString()}.xlsx`);
+}
+// "YYYY-MM-DD" (local) for a date string or ISO timestamp; '' when it is not a date.
+function exportDayKey(v) {
+    if (!v) return '';
+    const raw = toAsciiDigits(String(v)).trim();
+    if (/^\d{4}-\d{2}-\d{2}$/.test(raw)) return raw;
+    const dmy = raw.match(/^(\d{1,2})[\/\-.](\d{1,2})[\/\-.](\d{4})$/);
+    if (dmy) return `${dmy[3]}-${dmy[2].padStart(2, '0')}-${dmy[1].padStart(2, '0')}`;
+    const ymd = raw.match(/^(\d{4})[\/.](\d{1,2})[\/.](\d{1,2})$/);
+    if (ymd) return `${ymd[1]}-${ymd[2].padStart(2, '0')}-${ymd[3].padStart(2, '0')}`;
+    const d = new Date(raw);
+    return Number.isFinite(d.getTime()) ? getLocalDateString(d) : '';
+}
+// No dates picked = everything. With a range, a row with no usable date is left out.
+function exportInRange(day, from, to) {
+    if (!from && !to) return true;
+    if (!day) return false;
+    return (!from || day >= from) && (!to || day <= to);
+}
+
+// Everything the Finished Tasks page lists (our orders + Arabi requests), filtered by the request date.
+function getExportOrders(from, to) {
+    return getAllGlobalOrders().filter(o => exportInRange(exportDayKey(o.date) || exportDayKey(o.createdAt), from, to));
+}
+
+function canExportExcel() {
+    return !!state.currentUser && isTopAdmin(state.currentUser.role); // admin only, not Customer Services
+}
+function readExportRange() {
+    const from = (document.getElementById('exportFromDate') || {}).value || '';
+    const to = (document.getElementById('exportToDate') || {}).value || '';
+    if (from && to && from > to) {
+        showToast(L('"From date" must be before "To date".', 'يجب أن يكون "من تاريخ" قبل "إلى تاريخ".'), 'error');
+        return null;
+    }
+    return { from, to };
+}
+function rangeFileSuffix(r) {
+    return r.from || r.to ? `_${r.from || 'start'}_to_${r.to || 'today'}` : `_${getLocalDateString()}`;
+}
+
+function downloadFinishedTasksExcel() {
+    if (!canExportExcel()) return;
+    const r = readExportRange();
+    if (!r) return;
+    state.orders = JSON.parse(localStorage.getItem('ca_orders')) || state.orders;
+    state.tasks = JSON.parse(localStorage.getItem('ca_tasks')) || state.tasks;
+    const orders = getExportOrders(r.from, r.to);
+    if (!orders.length) {
+        showToast(L('Nothing found for these dates.', 'لا توجد بيانات في هذه التواريخ.'), 'info');
+        return;
+    }
+    makeSystemOrdersWorkbook(orders, `finished-tasks${rangeFileSuffix(r)}.xlsx`);
 }
 function downloadArabiExcel() {
     if (!canUseArabi()) return;
@@ -1865,6 +1930,7 @@ function downloadSystemExcelTemplate() {
 }
 window.downloadOrdersExcel = downloadOrdersExcel;
 window.downloadArabiExcel = downloadArabiExcel;
+window.downloadFinishedTasksExcel = downloadFinishedTasksExcel;
 window.downloadSystemExcelTemplate = downloadSystemExcelTemplate;
 
 
@@ -1992,6 +2058,7 @@ const TRANSLATIONS = {
         th_state: "State",
         th_task_id: "Task ID",
         th_title: "Title",
+        th_job_problem: "Job & Problem",
         th_details: "Details",
         th_assigned_to: "Assigned To",
         th_priority: "Priority",
@@ -2225,6 +2292,7 @@ const TRANSLATIONS = {
         th_state: "الحالة",
         th_task_id: "رقم المهمة",
         th_title: "العنوان",
+        th_job_problem: "المهمة والمشكلة",
         th_details: "التفاصيل",
         th_assigned_to: "المسند إليه",
         th_priority: "الأولوية",
@@ -2773,6 +2841,11 @@ Object.assign(AR_UI, {
     'View only': 'عرض فقط',
     'Conversations from the Contact Us bot. Any Customer Services agent can open a chat and answer it; the admin sees who answered.': 'محادثات من مساعد تواصل معنا. يمكن لأي موظف خدمة عملاء فتح المحادثة والرد عليها؛ ويرى المسؤول من قام بالرد.',
     'Download Excel': 'تحميل إكسل',
+    'Export to Excel': 'تصدير إلى إكسل',
+    'From date': 'من تاريخ',
+    'To date': 'إلى تاريخ',
+    'Finished tasks': 'المهام المنتهية',
+    'Leave both dates empty to download everything.': 'اترك التاريخين فارغين لتحميل كل شيء.',
     'Download all orders as an Excel sheet': 'تحميل كل الطلبات كملف إكسل',
     'Edit contact details': 'تعديل بيانات التواصل',
     'Email': 'البريد الإلكتروني',
@@ -3341,29 +3414,29 @@ function closeLogoutModal() {
 }
 
 function confirmLogout() {
-    closeLogoutModal();
+    // Each step is isolated: a failure in one (full browser storage, location cleanup, network)
+    // must never stop the logout from finishing.
+    const step = (label, fn) => { try { fn(); } catch (err) { console.warn('[Logout] ' + label + ' failed:', err); } };
+    step('close modal', closeLogoutModal);
     const wasTechnician = !!state.currentUser && state.currentUser.role === 'technician';
-    if (supabaseClient) {
-        supabaseClient.auth.signOut().catch(err => console.warn('[Supabase Auth] SignOut warning:', err));
-    }
     state.currentUser = null;
-    saveState();
-    if (wasTechnician) stopLocationSharing(); // the only way to turn technician location off
-    sessionStorage.setItem('ca_last_view', 'home');
-
-    try {
-        history.replaceState({ view: 'home' }, '', '#home');
-    } catch (e) {
-        location.hash = '#home';
-    }
-
-    const form = document.getElementById('authForm');
-    if (form) form.reset();
-
-    showToast('Logged out safely.', 'info');
-    botResetForAuthChange(); // Reset chatbot session after logout
-    renderApp();
-    navigateTo('home', true);
+    step('clear session', () => { sessionStorage.removeItem('ca_current_user'); localStorage.removeItem('ca_current_user'); });
+    step('save state', saveState);
+    step('supabase sign out', () => {
+        if (!supabaseClient) return;
+        const p = supabaseClient.auth.signOut();
+        if (p && p.catch) p.catch(err => console.warn('[Supabase Auth] SignOut warning:', err));
+    });
+    if (wasTechnician) step('stop location', stopLocationSharing); // the only way to turn technician location off
+    step('reset view', () => {
+        sessionStorage.setItem('ca_last_view', 'home');
+        try { history.replaceState({ view: 'home' }, '', '#home'); } catch (e) { location.hash = '#home'; }
+    });
+    step('reset form', () => { const form = document.getElementById('authForm'); if (form) form.reset(); });
+    step('toast', () => showToast('Logged out safely.', 'info'));
+    step('reset bot', botResetForAuthChange); // Reset chatbot session after logout
+    step('render', renderApp);
+    step('go home', () => navigateTo('home', true));
 }
 
 // ================= DELETE USER MODAL FUNCTIONS =================
@@ -5614,6 +5687,31 @@ function isolateLatin(html) {
     return String(html).replace(/([A-Za-z][A-Za-z0-9_\-\/\.]*|\d[\d\/\.,:\-]*)/g, '<bdi dir="ltr">$1</bdi>');
 }
 
+// Address for display: building number split off, empty / "0" parts removed, parts joined cleanly.
+function formatAddressForCard(buildingNumber, rawAddress) {
+    const [building, rest] = splitBuildingAddress(buildingNumber || '', rawAddress || '');
+    const parts = String(rest || '').split(/[,،]+/).map(p => p.replace(/\s+/g, ' ').trim()).filter(p => p && !/^[0٠]+$/.test(p));
+    return { building, text: parts.join(state.currentLang === 'ar' ? '، ' : ', ') };
+}
+
+// Splits a task title into: what kind of job it is, the fault code (e.g. AC03) and the plain problem text.
+// "سحب الوحدة – استلامها: AC03 - (التبريد منعدم)"  ->  job: withdraw, code: AC03, problem: التبريد منعدم
+function parseTaskTitle(task) {
+    let base = cleanArabicText(task.fix || '') || cleanArabicText(task.title || '');
+    if (!cleanArabicText(task.fix || '')) {
+        // the title starts with the job type; that part is shown as its own tag instead
+        Object.values(PHASE_LABELS).flat().forEach(label => {
+            if (base.startsWith(label)) base = base.slice(label.length).replace(/^[\s:：\-–—]+/, '');
+        });
+    }
+    let code = '', problem = base;
+    const m = base.match(/^\s*([A-Za-z]{1,4}[\s-]?\d{1,4})\s*[-–—:]\s*([\s\S]*)$/);
+    if (m) { code = m[1].replace(/\s+/g, ''); problem = m[2]; }
+    problem = problem.replace(/^[\s(（]+|[\s)）]+$/g, '').replace(/\s+/g, ' ').trim();
+    return { code, problem: problem || base };
+}
+const PHASE_ICONS = { repair: 'fa-screwdriver-wrench', replace: 'fa-gears', withdraw: 'fa-truck-ramp-box', workshop: 'fa-industry', return: 'fa-rotate-left', unit: 'fa-box' };
+
 function buildTaskRow(task, technicianUsers, canManageTasks) {
     const needsAssignment = isTaskUnassigned(task);
     const isLate = isTaskLate(task);
@@ -5624,16 +5722,17 @@ function buildTaskRow(task, technicianUsers, canManageTasks) {
     const techOptions = technicianUsers.filter(u => isPlainTechnician(u) || u.username === task.assignedTo);
     const assistantOptions = technicianUsers.filter(u => isAssistantUser(u) || u.username === task.assistantTo);
     const assignSelect = (kind, list, current, placeholder, warn) => `
-        <select onchange="reassignTask('${task.id}', this.value, '${kind}')" class="block w-full bg-slate-100 dark:bg-slate-800 border rounded px-2 py-1 text-xs ${warn}">
+        <select onchange="reassignTask('${task.id}', this.value, '${kind}')" style="text-align-last:center" class="block w-full text-center bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg px-2 py-1.5 text-xs ${warn}">
             ${current ? '' : `<option value="" disabled selected>-- ${placeholder} --</option>`}
             ${kind === 'assistant' && current ? `<option value="">-- ${L('No assistant', 'بدون مساعد')} --</option>` : ''}
-            ${list.map(tech => `<option value="${tech.username}" ${tech.username === current ? 'selected' : ''}>${tech.name || tech.username} (@${tech.username}) — ${escapeHtml(getPositionLabel(tech))}</option>`).join('')}
+            ${list.map(tech => `<option value="${tech.username}" ${tech.username === current ? 'selected' : ''}>${escapeHtml(tech.name || tech.username)} · ${escapeHtml(getPositionLabel(tech))}</option>`).join('')}
         </select>`;
     const techWarn = isLate ? 'border-red-500 text-red-600 font-bold' : needsAssignment ? 'border-yellow-400 text-yellow-600 font-bold' : '';
+    const roleLabel = (icon, text) => `<span class="block text-center text-[9px] font-extrabold uppercase tracking-wide text-slate-400 mb-0.5"><i class="fa-solid ${icon} me-1"></i>${text}</span>`;
     const assignedCell = (canManageTasks && task.status !== 'Done') ? `
-        <div class="space-y-1.5 min-w-[170px]">
-            ${assignSelect('technician', techOptions, task.assignedTo, L('Assign Technician', 'تعيين فني'), techWarn)}
-            ${(task.assignedTo || task.assistantTo) ? assignSelect('assistant', assistantOptions, task.assistantTo, L('Assign Assistant', 'تعيين مساعد'), '') : ''}
+        <div class="space-y-2 min-w-[190px]">
+            <div>${roleLabel('fa-screwdriver-wrench', L('Technician', 'الفني'))}${assignSelect('technician', techOptions, task.assignedTo, L('Assign Technician', 'تعيين فني'), techWarn)}</div>
+            ${(task.assignedTo || task.assistantTo) ? `<div>${roleLabel('fa-user-group', L('Assistant', 'المساعد'))}${assignSelect('assistant', assistantOptions, task.assistantTo, L('Assign Assistant', 'تعيين مساعد'), '')}</div>` : ''}
         </div>
     ` : `<span class="font-bold">${formatTaskAssignees(task) || '—'}</span>`;
     const linkedOrder = task.orderId ? state.orders.find(o => o.id === task.orderId) : null;
@@ -5666,33 +5765,76 @@ function buildTaskRow(task, technicianUsers, canManageTasks) {
     const stateChip = isLate
         ? `<span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[9px] font-extrabold bg-red-600 text-white uppercase"><i class="fa-solid fa-triangle-exclamation"></i> ${L('Late', 'متأخر')}</span>`
         : needsAssignment
-            ? `<span class="inline-flex items-center px-2 py-0.5 rounded-full text-[9px] font-extrabold bg-yellow-100 text-yellow-700 dark:bg-yellow-950 dark:text-yellow-400 uppercase">Needs Assignment</span>`
+            ? `<span class="inline-flex items-center px-2 py-0.5 rounded-full text-[9px] font-extrabold bg-yellow-100 text-yellow-700 dark:bg-yellow-950 dark:text-yellow-400 uppercase">${L('Needs Assignment', 'بحاجة لتعيين')}</span>`
             : '';
 
+    // ---- tidy layout: Task | Customer + address | Assigned | Details (collapsed) ----
+    const rawAddressText = hasOwnCustomer ? cleanArabicText(task.address || '') : cleanArabicText(stripOrderRef(task.description || ''));
+    const addr = hasOwnCustomer ? formatAddressForCard(task.buildingNumber, rawAddressText) : { building: '', text: rawAddressText };
+    const clamp = 'display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden;';
+    const areaControl = canManageTasks
+        ? `<label class="inline-flex items-center gap-1.5 rounded-lg bg-sky-50 dark:bg-sky-950/30 border border-sky-100 dark:border-sky-900 ps-2 pe-1 py-0.5 text-[10px] font-extrabold text-sky-600 dark:text-sky-400 uppercase"><i class="fa-solid fa-hashtag"></i>${L('Area code', 'كود المنطقة')}
+            <input type="text" dir="ltr" value="${escapeHtml(task.areaCode || '')}" placeholder="—" title="${L('Edit area code', 'تعديل كود المنطقة')}"
+                onchange="updateTaskAreaCode('${task.id}', this.value)" onkeydown="if(event.key==='Enter'){this.blur();}"
+                class="w-16 px-1.5 py-0.5 text-[11px] font-extrabold text-center normal-case text-slate-800 dark:text-slate-100 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-md focus:outline-none focus:ring-2 focus:ring-sky-500"></label>`
+        : (task.areaCode ? `<span class="inline-flex items-center gap-1.5 rounded-lg bg-sky-50 dark:bg-sky-950/30 border border-sky-100 dark:border-sky-900 px-2 py-0.5 text-[10px] font-extrabold text-sky-600 dark:text-sky-400 uppercase"><i class="fa-solid fa-hashtag"></i>${L('Area code', 'كود المنطقة')} <span dir="ltr" class="text-[11px] normal-case text-slate-800 dark:text-slate-100">${escapeHtml(task.areaCode)}</span></span>` : '');
+    const nameBlock = hasOwnCustomer
+        ? `<span dir="auto" class="block font-extrabold text-[13px] text-slate-800 dark:text-slate-100 leading-snug">${escapeHtml(cleanArabicText(task.customerName || ''))}</span>${task.phone ? `<a href="tel:+${toInternationalDigits(task.phone)}" dir="ltr" class="inline-flex items-center gap-1.5 mt-0.5 text-[11px] font-mono text-slate-500 dark:text-slate-400 hover:text-emerald-600"><i class="fa-solid fa-phone text-emerald-500 text-[9px]"></i>${escapeHtml(task.phone)}</a>` : ''}`
+        : customerCell;
+    const addressCard = (addr.text || addr.building) ? `
+        <div class="w-full rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-100 dark:border-slate-700/60 px-2.5 py-2 flex flex-col items-center gap-1.5 text-center">
+            <i class="fa-solid fa-location-dot text-sky-500 text-xs shrink-0"></i>
+            <div class="min-w-0 w-full space-y-1 text-center">
+                ${addr.building ? `<span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-[10px] font-extrabold text-slate-600 dark:text-slate-300"><i class="fa-regular fa-building text-[9px]"></i>${L('Bldg', 'مبنى')} <span dir="ltr">${escapeHtml(addr.building)}</span></span>` : ''}
+                ${addr.text ? `<span dir="auto" title="${escapeHtml(rawAddressText)}" class="block text-[11px] leading-relaxed text-slate-600 dark:text-slate-300" style="${clamp}">${escapeHtml(addr.text)}</span>` : ''}
+            </div>
+        </div>` : '';
+    const hasNote = techNoteHasContent(task);
+    const createdLine = `${L('Created', 'أُنشئت')}: ${escapeHtml(formatDateTime(task.createdAt || task.createdDate))}${task.createdBy && task.createdBy !== 'Customer Sheet' && !/^@?technician/i.test(task.createdBy) ? ` · ${escapeHtml(task.createdBy === 'Arabi Sheet' ? L('Arabi Sheet', 'ملف عربي') : task.createdBy)}` : ''}`;
+    const priorityLine = task.priority && task.priority !== 'Normal' ? `<span class="block"><i class="fa-solid fa-flag text-red-400 me-1"></i>${L('Priority', 'الأولوية')}: ${escapeHtml(task.priority)}</span>` : '';
+    const dueLine = task.dueDate ? `<span class="block"><i class="fa-solid fa-calendar-day text-slate-400 me-1"></i>${L('Due Date', 'تاريخ الاستحقاق')}: ${escapeHtml(formatDateTime(task.dueDate))}</span>` : '';
+    const doneLine = (task.status === 'Done' && (task.completedAt || task.completedDate)) ? `<span class="block"><i class="fa-solid fa-circle-check text-emerald-500 me-1"></i>${L('Done', 'تم الإنجاز')}: ${escapeHtml(formatDateTime(task.completedAt || task.completedDate))}</span>` : '';
+    const moreCell = `
+        <details class="group text-center">
+            <summary class="cursor-pointer select-none inline-flex items-center gap-1.5 text-[11px] font-bold text-sky-600 dark:text-sky-400 hover:text-sky-700 list-none">
+                <i class="fa-solid fa-circle-info"></i>${L('Details', 'التفاصيل')}${hasNote ? '<span class="inline-block w-2 h-2 rounded-full bg-amber-400" title="' + L('Technician notes', 'ملاحظات الفني') + '"></span>' : ''}
+            </summary>
+            <div class="mt-2 space-y-1.5 text-[11px] text-center text-slate-500 dark:text-slate-400 min-w-[200px]">
+                <span class="block">${createdLine}</span>
+                ${doneLine}${priorityLine}${dueLine}
+                ${task.source === 'sheet' && task.notes ? `<span dir="auto" class="block"><i class="fa-regular fa-note-sticky text-amber-400 me-1"></i>${escapeHtml(task.notes)}</span>` : ''}
+                ${loc.label ? `<span class="block"><i class="fa-solid fa-location-dot text-sky-400 me-1"></i>${escapeHtml(getLocationLabel(loc.label))}</span>` : ''}
+                ${loc.coords ? `<span class="block">${renderMapLink(loc.coords)}</span>` : ''}
+                ${renderReceivedLine(task)}
+                ${getRepairPhotoCount(task) ? `<span class="block">${renderRepairPhotosIcon(task)}</span>` : ''}
+                ${renderAssignedByDetails(task)}
+                ${renderTechNoteView(task)}
+            </div>
+        </details>`;
+
+    const titleInfo = parseTaskTitle(task);
     return `
-    <tr class="hover:bg-slate-50 dark:hover:bg-slate-800/40 ${isLate ? 'bg-red-50 dark:bg-red-950/30 border-l-4 border-l-red-500' : needsAssignment ? 'bg-yellow-50/50 dark:bg-yellow-950/10' : delayState === 'returned' ? 'bg-teal-50/60 dark:bg-teal-950/20' : ''}">
-        <td class="p-4">
-            <span dir="auto" class="font-semibold block leading-snug" style="unicode-bidi:plaintext">${isolateLatin(escapeHtml(cleanArabicText(task.title)))}</span>
-            <span class="mt-1.5 flex flex-wrap items-center gap-1">${phaseChip}${stateChip}${delayChip}</span>
-            ${delayNote}
-            ${isLate ? `<span class="block text-[10px] text-red-600 dark:text-red-400 mt-1"><i class="fa-regular fa-clock me-1"></i>${L('Waiting since', 'بانتظار فني منذ')} ${escapeHtml(formatDateTime(waitingSince))}</span>` : ''}
+    <tr class="align-top hover:bg-slate-50 dark:hover:bg-slate-800/40 ${isLate ? 'bg-red-50 dark:bg-red-950/30 border-l-4 border-l-red-500' : needsAssignment ? 'bg-yellow-50/50 dark:bg-yellow-950/10' : delayState === 'returned' ? 'bg-teal-50/60 dark:bg-teal-950/20' : ''}">
+        <td class="p-4 max-w-[280px] text-center" data-label="${L('Job & Problem', 'المهمة والمشكلة')}">
+            <div class="flex flex-col items-center gap-2">
+                <span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-sky-50 dark:bg-sky-950/40 border border-sky-100 dark:border-sky-900 text-[11px] font-extrabold text-sky-700 dark:text-sky-300"><i class="fa-solid ${PHASE_ICONS[phase] || 'fa-wrench'}"></i>${escapeHtml(getPhaseLabel(phase))}</span>
+                <span dir="auto" class="block font-bold text-[13px] leading-snug text-slate-800 dark:text-slate-100" style="unicode-bidi:plaintext">${isolateLatin(escapeHtml(titleInfo.problem))}</span>
+                ${titleInfo.code ? `<span class="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-amber-50 dark:bg-amber-950/30 border border-amber-100 dark:border-amber-900 text-[10px] font-extrabold text-amber-700 dark:text-amber-400"><i class="fa-solid fa-barcode"></i>${L('Fault code', 'كود العطل')} <span dir="ltr" class="text-[11px]">${escapeHtml(titleInfo.code)}</span></span>` : ''}
+                <span class="flex flex-wrap items-center justify-center gap-1">${stateChip}${delayChip}</span>
+                ${delayNote}
+                ${isLate ? `<span class="block text-[10px] text-red-600 dark:text-red-400"><i class="fa-regular fa-clock me-1"></i>${L('Waiting since', 'بانتظار فني منذ')} ${escapeHtml(formatDateTime(waitingSince))}</span>` : ''}
+            </div>
         </td>
-        <td class="p-4 text-slate-500 text-[11px] space-y-1" data-label="${L('Details','التفاصيل')}">
-            <span dir="auto" class="block leading-relaxed">${hasOwnCustomer ? `<i class="fa-solid fa-location-dot text-sky-400 me-1"></i>${escapeHtml(cleanArabicText(task.address || ''))}` : stripOrderRef(task.description)}</span>
-            ${task.areaCode ? `<span class="block"><i class="fa-solid fa-hashtag text-sky-400 me-1"></i>${L('Area code', 'كود المنطقة')}: <span dir="ltr" class="font-bold">${escapeHtml(task.areaCode)}</span></span>` : ''}
-            ${task.source === 'sheet' && task.notes ? `<span dir="auto" class="block text-slate-500 dark:text-slate-400"><i class="fa-regular fa-note-sticky text-amber-400 me-1"></i>${escapeHtml(task.notes)}</span>` : ''}
-            ${loc.label ? `<span class="block"><i class="fa-solid fa-location-dot text-sky-400 me-1"></i>${escapeHtml(getLocationLabel(loc.label))}</span>` : ''}
-            ${loc.coords ? `<span class="block">${renderMapLink(loc.coords)}</span>` : ''}
-            <span class="block text-slate-400">${L('Created', 'أُنشئت')} ${escapeHtml(formatDateTime(task.createdAt || task.createdDate))}${task.createdBy && task.createdBy !== 'Customer Sheet' ? ` · ${escapeHtml(task.createdBy === 'Arabi Sheet' ? L('Arabi Sheet', 'ملف عربي') : task.createdBy)}` : ''}</span>
-            ${task.status === 'Open' && waitingSince && !isLate && false ? `<span class="block text-slate-400"><i class="fa-regular fa-clock me-1"></i>${L('Waiting since', 'بانتظار منذ')} ${escapeHtml(formatDateTime(waitingSince))}</span>` : ''}
-            ${renderAssignedByDetails(task)}
-            ${renderTechNoteView(task)}
+        <td class="p-4 max-w-[340px] text-center" data-label="${L('Customer','العميل')}">
+            <div class="flex flex-col items-center gap-2">
+                <div class="flex items-center justify-center gap-2 flex-wrap">${sourceChip}</div>
+                <div class="text-center">${nameBlock}</div>
+                ${addressCard}
+                <div class="flex items-center justify-center gap-2 flex-wrap">${areaControl}${folderLink}</div>
+            </div>
         </td>
-        <td class="p-4" data-label="${L('Customer','العميل')}"><span class="block">${sourceChip}</span>${customerCell}${folderLink}</td>
-        <td class="p-4" data-label="${L('Assigned To','المسند إليه')}">${assignedCell}</td>
-        <td class="p-4 text-slate-500 text-[11px]" data-label="${L('Priority','الأولوية')}">${task.priority && task.priority !== 'Normal' ? task.priority : '<span class="text-slate-300">—</span>'}</td>
-        <td class="p-4 text-slate-500 text-[11px]" data-label="${L('Due Date','تاريخ الاستحقاق')}">${task.dueDate || 'N/A'}</td>
-        <td class="p-4" data-label="${L('Status','الحالة')}">${renderTaskStatusBadge(task.status)}${(task.status === 'Done' && (task.completedAt || task.completedDate)) ? `<span class="block text-[10px] text-slate-400 mt-1">${escapeHtml(formatDateTime(task.completedAt || task.completedDate))}</span>` : ''}${renderReceivedLine(task)}${getRepairPhotoCount(task) ? `<span class="block mt-1.5">${renderRepairPhotosIcon(task)}</span>` : ''}</td>
+        <td class="p-4 text-center" data-label="${L('Assigned To','المسند إليه')}">${assignedCell}</td>
+        <td class="p-4 text-center" data-label="${L('Details','التفاصيل')}">${moreCell}</td>
     </tr>
     `;
 }
@@ -6190,6 +6332,8 @@ function renderAdminDashboard() {
     const ordersSection = document.getElementById('adminOrdersSection');
     const canSeeOrders = isHeadAdmin || isHR;
     if (ordersSection) ordersSection.classList.toggle('hidden', !canSeeOrders);
+    const excelBar = document.getElementById('excelExportBar');
+    if (excelBar) excelBar.classList.toggle('hidden', !isHeadAdmin);
 
     if (canSeeOrders) {
         // Only customers ever place orders — staff accounts (admin/Customer Services/
@@ -6203,7 +6347,7 @@ function renderAdminDashboard() {
         if (filterSelect) {
             const userList = state.users.filter(u => !isStaffRole(u.role)).map(u => u.username);
 
-            let optionsHtml = `<option value="all" ${selectedUser === 'all' ? 'selected' : ''}>${L('All Customers','كل العملاء')}</option><option value="arabi" ${selectedUser === 'arabi' ? 'selected' : ''}>${L('Arabi Customers','عملاء عربي')}</option>`;
+            let optionsHtml = `<option value="all" ${selectedUser === 'all' ? 'selected' : ''}>${L('All Customers','كل العملاء')}</option>`;
             userList.forEach(uname => {
                 const uObj = state.users.find(u => u.username.toLowerCase() === uname.toLowerCase());
                 const label = uObj && uObj.name ? `@${uname} (${uObj.name})` : `@${uname}`;
@@ -6213,11 +6357,24 @@ function renderAdminDashboard() {
             filterSelect.innerHTML = optionsHtml;
         }
 
+        // Source tabs: All / Our customers / Arabi (works together with the search box below)
+        const isArabiOrder = o => o.source === 'arabi';
+        const sourceTabs = document.getElementById('finishedSourceTabs');
+        if (sourceTabs) {
+            const countOf = k => customerOrders.filter(o => k === 'all' || (k === 'arabi' ? isArabiOrder(o) : !isArabiOrder(o))).length;
+            sourceTabs.innerHTML = [['all', L('All', 'الكل')], ['ours', L('Our customers', 'عملاؤنا')], ['arabi', L('Arabi', 'عربي')]]
+                .map(([k, label]) => `<button type="button" onclick="setFinishedSource('${k}')" class="cs-tab ${finishedSourceFilter === k ? 'active' : ''}">${label}<span class="cs-tab-count">${countOf(k)}</span></button>`).join('');
+        }
+        const userFilterWrap = document.getElementById('adminOrderUserFilterWrap');
+        if (userFilterWrap) userFilterWrap.classList.toggle('hidden', finishedSourceFilter === 'arabi'); // the customer list only applies to our own customers
+
         const currentFilter = filterSelect ? filterSelect.value : 'all';
-        const byUser = currentFilter === 'all'
-            ? customerOrders
-            : currentFilter === 'arabi' ? customerOrders.filter(o => o.source === 'arabi')
-            : customerOrders.filter(o => o.source !== 'arabi' && String(o.username || '').toLowerCase() === currentFilter.toLowerCase());
+        const bySource = finishedSourceFilter === 'arabi' ? customerOrders.filter(isArabiOrder)
+            : finishedSourceFilter === 'ours' ? customerOrders.filter(o => !isArabiOrder(o))
+            : customerOrders;
+        const byUser = (currentFilter === 'all' || finishedSourceFilter === 'arabi')
+            ? bySource
+            : bySource.filter(o => !isArabiOrder(o) && String(o.username || '').toLowerCase() === currentFilter.toLowerCase());
 
         // Search by customer name, username, phone / WhatsApp number or order ref
         const orderSearchInput = document.getElementById('adminOrderSearch');
@@ -6297,7 +6454,7 @@ function renderAdminDashboard() {
             document.getElementById('adminTaskFilterHead').innerHTML = mainHead ? mainHead.innerHTML : '';
             document.getElementById('adminTaskFilterBody').innerHTML = list.length
                 ? list.map(task => buildTaskRow(task, technicianUsers, canManageTasks)).join('')
-                : `<tr><td colspan="7" class="text-center p-6 text-slate-400 font-bold">No tasks in this category.</td></tr>`;
+                : `<tr><td colspan="4" class="text-center p-6 text-slate-400 font-bold">No tasks in this category.</td></tr>`;
         }
     }
 
@@ -6311,7 +6468,7 @@ function renderAdminDashboard() {
         const activeTasks = state.tasks.filter(task => task.status !== 'Done');
         const visibleTasks = (canManageTasks ? activeTasks : activeTasks.filter(task => isTaskAssignedTo(task, state.currentUser.username) && getDelayState(task) !== 'delayed')).filter(taskMatches);
         if (visibleTasks.length === 0) {
-            taskTable.innerHTML = `<tr><td colspan="7" class="text-center p-6 text-slate-400 font-bold">${canManageTasks && taskSearch.term ? L('No tasks match your search.', 'لا توجد مهام مطابقة للبحث.') : 'No active tasks.'}</td></tr>`;
+            taskTable.innerHTML = `<tr><td colspan="4" class="text-center p-6 text-slate-400 font-bold">${canManageTasks && taskSearch.term ? L('No tasks match your search.', 'لا توجد مهام مطابقة للبحث.') : 'No active tasks.'}</td></tr>`;
         } else {
             taskTable.innerHTML = visibleTasks.map(task => buildTaskRow(task, technicianUsers, canManageTasks)).join('');
         }
@@ -7959,22 +8116,49 @@ function renderPaymentsPage() {
     const all = getPaymentItems();
     const todayOnly = paymentsFilter === 'today';
     const money = n => `${(Number(n) || 0).toLocaleString()} EGP`;
-    const csReceipts = getCSAcceptedReceipts();
+    // Only money collected TODAY. Admin sees it split per Customer Services agent; a CS agent sees only their own.
+    const receiptDay = r => {
+        const at = String(r.at || '');
+        if (/^\d{4}-\d{2}-\d{2}$/.test(at)) return at;
+        const d = new Date(at);
+        return isNaN(d.getTime()) ? at.slice(0, 10) : getLocalDateString(d);
+    };
+    const isAdminView = isTopAdmin(state.currentUser.role);
+    const meName = String(state.currentUser.username || '').toLowerCase();
+    const csReceipts = getCSAcceptedReceipts().filter(r => receiptDay(r) === today && (isAdminView || String(r.by).toLowerCase() === meName));
     const csMoney = csReceipts.reduce((sum, row) => sum + row.amount, 0);
     const csByName = new Map(state.users.map(u => [String(u.username || '').toLowerCase(), u]));
-    const csAcceptedHtml = `<details class="cs-receipts-card rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-sm overflow-hidden">
+    const kindLabel = k => ({ insurance: L('Insurance','تأمين'), 'manual-insurance': L('Insurance','تأمين'), buy: L('Purchase','شراء'), fix: L('Repair','صيانة') })[k] || k;
+    const receiptsTable = rows => `<div class="overflow-x-auto"><table class="w-full min-w-[520px] text-start text-xs">
+        <thead><tr class="text-slate-500 dark:text-slate-300"><th class="p-3 text-start">${L('Customer', 'العميل')}</th><th class="p-3 text-start">${L('Type', 'النوع')}</th><th class="p-3 text-start">${L('Amount', 'المبلغ')}</th><th class="p-3 text-start">${L('Time', 'الوقت')}</th></tr></thead>
+        <tbody class="divide-y divide-slate-100 dark:divide-slate-800">${rows.map(r => { const t = new Date(r.at); const time = /^\d{4}-\d{2}-\d{2}$/.test(String(r.at)) || isNaN(t.getTime()) ? '—' : t.toLocaleTimeString(state.currentLang === 'ar' ? 'ar-EG' : 'en-GB', { hour: 'numeric', minute: '2-digit', hour12: true }); return `<tr><td class="p-3" dir="auto">${escapeHtml(r.customer || '—')}</td><td class="p-3">${escapeHtml(kindLabel(r.kind))}</td><td class="p-3 font-extrabold text-emerald-600 whitespace-nowrap">${money(r.amount)}</td><td class="p-3 whitespace-nowrap">${escapeHtml(time)}</td></tr>`; }).join('')}</tbody>
+        </table></div>`;
+    const csAgents = isAdminView
+        ? state.users.filter(u => u.role === 'hr').map(u => ({ username: u.username, name: u.name || u.username }))
+        : [{ username: state.currentUser.username, name: state.currentUser.name || state.currentUser.username }];
+    // receipts from an agent whose account no longer exists still show up
+    csReceipts.forEach(r => { if (!csAgents.some(a => String(a.username).toLowerCase() === String(r.by).toLowerCase())) csAgents.push({ username: r.by, name: r.by }); });
+    const agentCards = csAgents.map(a => ({ ...a, rows: csReceipts.filter(r => String(r.by).toLowerCase() === String(a.username).toLowerCase()) }))
+        .map(a => ({ ...a, sum: a.rows.reduce((n, r) => n + r.amount, 0) }))
+        .sort((x, y) => y.sum - x.sum || String(x.name).localeCompare(String(y.name)));
+    const csAcceptedHtml = `<details class="cs-receipts-card rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-sm overflow-hidden" ${isAdminView ? 'open' : ''}>
         <summary class="flex items-center flex-wrap gap-3 p-4 sm:p-5 cursor-pointer">
             <span class="w-11 h-11 rounded-xl bg-emerald-100 dark:bg-emerald-950 text-emerald-600 flex items-center justify-center"><i class="fa-solid fa-hand-holding-dollar"></i></span>
-            <div class="flex-1 min-w-[170px]"><h3 class="font-extrabold">${L('Accepted by Customer Service', 'المدفوعات المقبولة بواسطة خدمة العملاء')}</h3><p class="text-xs text-slate-500 dark:text-slate-300">${L('Approved receipts only · tap to see who accepted each payment', 'المدفوعات المعتمدة فقط · افتح لمعرفة من استلم كل دفعة')}</p></div>
-            <strong class="text-xl font-extrabold text-emerald-600 tabular-nums">${money(csMoney)}</strong>
-            <span class="text-xs font-bold text-slate-500">${csReceipts.length} ${L('receipts', 'دفعات')}</span>
+            <div class="flex-1 min-w-[170px]"><h3 class="font-extrabold">${L('Collected today by Customer Service', 'المحصّل اليوم بواسطة خدمة العملاء')}</h3><p class="text-xs text-slate-500 dark:text-slate-300">${isAdminView ? L('Approved receipts of today, split per agent', 'مدفوعات اليوم المعتمدة، مقسمة حسب كل موظف') : L('Your approved receipts of today', 'مدفوعاتك المعتمدة اليوم')}</p></div>
+            ${isAdminView ? `<span class="text-xs font-bold text-slate-500">${agentCards.length} ${L('agents', 'موظفين')}</span>` : `<strong class="text-xl font-extrabold text-emerald-600 tabular-nums">${money(csMoney)}</strong><span class="text-xs font-bold text-slate-500">${csReceipts.length} ${L('receipts', 'دفعات')}</span>`}
             <i class="fa-solid fa-chevron-down text-slate-400"></i>
         </summary>
-        <div class="px-4 pb-5 border-t border-slate-200 dark:border-slate-800">
-            ${csReceipts.length ? `<div class="overflow-x-auto"><table class="w-full min-w-[630px] text-start text-xs">
-                <thead><tr class="text-slate-500 dark:text-slate-300"><th class="p-3 text-start">${L('Accepted by', 'تم بواسطة')}</th><th class="p-3 text-start">${L('Customer', 'العميل')}</th><th class="p-3 text-start">${L('Type', 'النوع')}</th><th class="p-3 text-start">${L('Amount', 'المبلغ')}</th><th class="p-3 text-start">${L('Date', 'التاريخ')}</th></tr></thead>
-                <tbody class="divide-y divide-slate-100 dark:divide-slate-800">${csReceipts.map(r => { const u = csByName.get(String(r.by).toLowerCase()); return `<tr><td class="p-3 font-bold">${escapeHtml((u && u.name) || r.by)}<small class="block text-slate-500">@${escapeHtml(r.by)}</small></td><td class="p-3" dir="auto">${escapeHtml(r.customer || '—')}</td><td class="p-3">${escapeHtml(({ insurance: L('Insurance','تأمين'), 'manual-insurance': L('Insurance','تأمين'), buy: L('Purchase','شراء'), fix: L('Repair','صيانة') })[r.kind] || r.kind)}</td><td class="p-3 font-extrabold text-emerald-600 whitespace-nowrap">${money(r.amount)}</td><td class="p-3 whitespace-nowrap">${escapeHtml(String(r.at).slice(0, 10) || '—')}</td></tr>`; }).join('')}</tbody>
-                </table></div>` : `<p class="p-4 text-center text-slate-500">${L('No CS-accepted payments yet.', 'لا توجد مدفوعات مقبولة بواسطة خدمة العملاء بعد.')}</p>`}
+        <div class="px-4 pb-5 pt-3 border-t border-slate-200 dark:border-slate-800 space-y-3">
+            ${isAdminView ? (agentCards.length ? agentCards.map(a => `<details class="rounded-xl border border-slate-200 dark:border-slate-700 overflow-hidden" ${a.rows.length ? '' : ''}>
+                <summary class="flex items-center flex-wrap gap-3 px-4 py-3 cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-800/40">
+                    <span class="flex-1 min-w-[140px]"><strong class="block text-sm" dir="auto">${escapeHtml(a.name)}</strong><span class="block text-[11px] text-slate-500" dir="ltr">@${escapeHtml(a.username)}</span></span>
+                    <span class="text-xs font-bold text-slate-500">${a.rows.length} ${L('receipts', 'دفعات')}</span>
+                    <strong class="text-lg font-extrabold tabular-nums ${a.sum ? 'text-emerald-600' : 'text-slate-400'}">${money(a.sum)}</strong>
+                    <i class="fa-solid fa-chevron-down text-slate-400"></i>
+                </summary>
+                <div class="border-t border-slate-200 dark:border-slate-700 px-2">${a.rows.length ? receiptsTable(a.rows) : `<p class="p-4 text-center text-slate-500 text-xs">${L('Nothing collected today.', 'لم يتم تحصيل أي مبلغ اليوم.')}</p>`}</div>
+            </details>`).join('') : `<p class="p-4 text-center text-slate-500">${L('No Customer Services accounts.', 'لا توجد حسابات خدمة عملاء.')}</p>`)
+            : (csReceipts.length ? receiptsTable(csReceipts) : `<p class="p-4 text-center text-slate-500">${L('Nothing collected today.', 'لم يتم تحصيل أي مبلغ اليوم.')}</p>`)}
         </div>
     </details>`;
     const sections = [
@@ -10900,6 +11084,21 @@ window.closeOrderDetailsModal = closeOrderDetailsModal;
         renderAdminDashboard();
     }
 
+    // When the dashboard search is set to "Area code" and a code is typed, assigning one task
+    // assigns every open task with the same area code. Each task can still be changed by hand afterwards.
+    function getAreaAssignGroup(task) {
+        const { by, term } = getTaskSearchState();
+        if (by !== 'area' || !term) return [task];
+        const areaOf = t => {
+            const found = getTaskSearchFields(t).area.find(v => normAreaCode(v));
+            return found ? normAreaCode(found) : '';
+        };
+        const key = areaOf(task);
+        if (!key) return [task];
+        const group = state.tasks.filter(t => t.status !== 'Done' && areaOf(t) === key);
+        return group.includes(task) ? group : [task].concat(group);
+    }
+
     // kind: 'technician' (default) or 'assistant'. Both get the task and can work on it.
     function reassignTask(taskId, newAssignee, kind) {
         const isTaskManager = state.currentUser && (isTopAdmin(state.currentUser.role) || state.currentUser.role === 'hr');
@@ -10921,14 +11120,22 @@ window.closeOrderDetailsModal = closeOrderDetailsModal;
         const isAssistant = kind === 'assistant';
         const field = isAssistant ? 'assistantTo' : 'assignedTo';
         const otherField = isAssistant ? 'assignedTo' : 'assistantTo';
+        const byField = isAssistant ? 'assistantBy' : 'assignedBy';
+        const group = getAreaAssignGroup(task);
+        const many = group.length > 1;
 
-        // Choosing "No assistant" just takes the assistant off the task.
+        // Choosing "No assistant" just takes the assistant off the task (or off every task in the area).
         if (isAssistant && !newAssignee) {
-            task.assistantTo = '';
-            task.assistantBy = null;
-            if (isTaskUnassigned(task)) task.unassignedSince = new Date().toISOString();
+            group.forEach(t => {
+                if (!t.assistantTo) return;
+                t.assistantTo = '';
+                t.assistantBy = null;
+                if (isTaskUnassigned(t)) t.unassignedSince = new Date().toISOString();
+            });
             saveState();
-            showToast(L('Assistant removed from the task.', 'تم إزالة المساعد من المهمة.'), 'success');
+            showToast(many
+                ? L(`Assistant removed from ${group.length} tasks in the same area code.`, `تمت إزالة المساعد من ${group.length} مهام في نفس كود المنطقة.`)
+                : L('Assistant removed from the task.', 'تم إزالة المساعد من المهمة.'), 'success');
             renderAdminDashboard();
             return;
         }
@@ -10945,12 +11152,22 @@ window.closeOrderDetailsModal = closeOrderDetailsModal;
         }
 
         const previousAssignee = task[field];
-        task[field] = newAssignee;
-        task[isAssistant ? 'assistantBy' : 'assignedBy'] = makeAssignerInfo(); // who assigned it (shown in task details)
-        task.assignedAt = new Date().toISOString(); // starts the 4-hour "late" clock for this assignment
+        const nowIso = new Date().toISOString();
+        const info = makeAssignerInfo(); // who assigned it (shown in task details)
+        let applied = 0;
+        group.forEach(t => {
+            if (t[otherField] === newAssignee) return; // same person can't be both technician and assistant
+            if (t !== task && t[field] === newAssignee) { applied++; return; } // already on it
+            t[field] = newAssignee;
+            t[byField] = (info && typeof info === 'object') ? Object.assign({}, info) : info;
+            t.assignedAt = nowIso; // starts the 4-hour "late" clock for this assignment
+            applied++;
+        });
         saveState();
         const who = isAssistant ? L('Assistant', 'المساعد') : L('Technician', 'الفني');
-        if (!previousAssignee) {
+        if (many) {
+            showToast(L(`${who}: @${newAssignee} assigned to ${applied} tasks in the same area code.`, `${who}: تم تعيين @${newAssignee} على ${applied} مهام في نفس كود المنطقة.`), 'success');
+        } else if (!previousAssignee) {
             showToast(`${who}: task assigned to @${newAssignee}.`, 'success');
         } else {
             showToast(`${who}: task withdrawn from @${previousAssignee} and reassigned to @${newAssignee}.`, 'success');
@@ -10958,6 +11175,29 @@ window.closeOrderDetailsModal = closeOrderDetailsModal;
         renderAdminDashboard();
     }
 
+    // Admin and Customer Services can correct a task's area code from the dashboard.
+    // The linked order and the other steps of the same job get the same code, so the area filter stays consistent.
+    function updateTaskAreaCode(taskId, value) {
+        if (!state.currentUser || !(isTopAdmin(state.currentUser.role) || state.currentUser.role === 'hr')) {
+            showToast('Only the head admin or Customer Services can change the area code.', 'error');
+            renderAdminDashboard();
+            return;
+        }
+        const task = state.tasks.find(t => t.id === taskId);
+        if (!task) return;
+        const code = String(value || '').trim();
+        const rootId = getArabiRootTaskId(task);
+        state.tasks.forEach(t => {
+            if (t.id === task.id || getArabiRootTaskId(t) === rootId) t.areaCode = code;
+        });
+        const orderIds = new Set(state.tasks.filter(t => t.orderId && getArabiRootTaskId(t) === rootId).map(t => t.orderId));
+        state.orders.forEach(o => { if (orderIds.has(o.id)) o.areaCode = code; });
+        saveState();
+        showToast(L('Area code updated.', 'تم تحديث كود المنطقة.'), 'success');
+        renderAdminDashboard();
+    }
+    window.updateTaskAreaCode = updateTaskAreaCode;
+    
     // Marks the task Done. Repair jobs must have the "money received" amount
     // (0 is fine) AND all 4 repair photos (Compressor + its Serial/Model,
     // Fan + its Serial/Model) attached first; unit orders collect no money on
