@@ -798,6 +798,13 @@ const TASK_COUNTERS = [
 ];
 let activeTaskCounter = null; // which counter's list is open below the counters
 
+// Overview: which technician's card is open (shows that technician's active tasks)
+let activeWorkloadTech = null;
+function setWorkloadTech(username) {
+    activeWorkloadTech = (activeWorkloadTech === username) ? null : username;
+    renderAdminDashboard();
+}
+
 // Finished Tasks page: which customers to show - all | ours (our own customers) | arabi
 let finishedSourceFilter = 'all';
 function setFinishedSource(key) {
@@ -906,8 +913,10 @@ function renderTechnicianWorkload() {
                 const bar = r.total === 0 ? 'bg-emerald-500' : r.total > avg + 1 ? 'bg-red-500' : r.total > avg ? 'bg-amber-500' : 'bg-sky-500';
                 const name = escapeHtml(r.user.name || r.user.username);
                 const role = isAssistantUser(r.user) ? L('Assistant', 'مساعد') : L('Technician', 'فني');
+                const isOpen = activeWorkloadTech === r.user.username;
                 return `
-                <div class="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 ps-5 pe-4 py-3">
+                <button type="button" onclick="setWorkloadTech('${escapeHtml(r.user.username)}')" aria-pressed="${isOpen}" title="${L('Show this technician\'s tasks', 'عرض مهام هذا الفني')}"
+                    class="text-start w-full rounded-2xl border ${isOpen ? 'border-sky-500 ring-2 ring-sky-400/40 bg-sky-50 dark:bg-sky-950/30' : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900'} hover:border-sky-400 transition ps-5 pe-4 py-3">
                     <div class="flex items-center justify-between gap-3">
                         <div class="min-w-0">
                             <p class="text-xs font-extrabold truncate">${name}</p>
@@ -922,10 +931,40 @@ function renderTechnicianWorkload() {
                         ${chip(r.late, L('Late', 'متأخر'), 'text-red-500')}
                         ${chip(r.delayed, L('Delayed', 'مؤجل'), 'text-fuchsia-500')}
                     </div>
-                </div>`;
+                </button>`;
             }).join('')}
         </div>
+        ${renderWorkloadTaskList(rows)}
     </div>`;
+}
+
+// The tasks behind the number on the clicked technician card
+function renderWorkloadTaskList(rows) {
+    const row = rows.find(r => r.user.username === activeWorkloadTech);
+    if (!row) return '';
+    const canManage = !!state.currentUser && (isTopAdmin(state.currentUser.role) || state.currentUser.role === 'hr');
+    const technicianUsers = state.users.filter(u => u.role === 'technician');
+    const tasks = state.tasks.filter(t => t.status !== 'Done' && isTaskAssignedTo(t, row.user.username))
+        .sort((a, b) => String(a.createdAt || a.createdDate || '').localeCompare(String(b.createdAt || b.createdDate || '')));
+    const name = escapeHtml(row.user.name || row.user.username);
+    return `
+        <div class="rounded-2xl border border-sky-300 dark:border-sky-800 bg-white dark:bg-slate-900 overflow-hidden shadow-sm">
+            <div class="flex items-center justify-between gap-3 px-5 py-3 border-b border-slate-100 dark:border-slate-800 bg-sky-50/60 dark:bg-sky-950/20">
+                <h4 class="text-xs font-extrabold uppercase tracking-wide text-slate-600 dark:text-slate-300"><i class="fa-solid fa-list-check text-sky-500 me-1.5"></i>${name} · ${L('Tasks', 'المهام')} (${tasks.length})</h4>
+                <button type="button" onclick="setWorkloadTech('${escapeHtml(row.user.username)}')" class="text-[11px] font-bold text-slate-400 hover:text-slate-600 dark:hover:text-white"><i class="fa-solid fa-xmark"></i> ${L('Close', 'إغلاق')}</button>
+            </div>
+            <div class="overflow-x-auto overflow-y-auto max-h-[60vh] custom-scrollbar">
+                <table class="w-full text-left border-collapse text-xs">
+                    <thead class="sticky top-0 z-10"><tr class="bg-slate-50 dark:bg-slate-800 border-b border-slate-200 dark:border-slate-800 text-slate-400 font-bold uppercase">
+                        <th class="p-4 text-center">${L('Job & Problem', 'المهمة والمشكلة')}</th><th class="p-4 text-center">${L('Customer', 'العميل')}</th>
+                        <th class="p-4 text-center">${L('Assigned To', 'المسند إليه')}</th><th class="p-4 text-center">${L('Report', 'التقرير')}</th>
+                    </tr></thead>
+                    <tbody class="divide-y divide-slate-100 dark:divide-slate-800">
+                        ${tasks.length ? tasks.map(t => buildTaskRow(t, technicianUsers, canManage)).join('') : `<tr><td colspan="4" class="text-center p-6 text-slate-400 font-bold">${L('No active tasks.', 'لا توجد مهام نشطة.')}</td></tr>`}
+                    </tbody>
+                </table>
+            </div>
+        </div>`;
 }
 
 function renderTaskCounters() {
