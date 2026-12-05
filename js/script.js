@@ -2060,6 +2060,7 @@ const TRANSLATIONS = {
         th_title: "Title",
         th_job_problem: "Job & Problem",
         th_details: "Details",
+        th_report: "Report",
         th_assigned_to: "Assigned To",
         th_priority: "Priority",
         th_due_date: "Due Date",
@@ -2294,6 +2295,7 @@ const TRANSLATIONS = {
         th_title: "العنوان",
         th_job_problem: "المهمة والمشكلة",
         th_details: "التفاصيل",
+        th_report: "التقرير",
         th_assigned_to: "المسند إليه",
         th_priority: "الأولوية",
         th_due_date: "تاريخ الاستحقاق",
@@ -5797,7 +5799,7 @@ function buildTaskRow(task, technicianUsers, canManageTasks) {
     const moreCell = `
         <details class="group text-center">
             <summary class="cursor-pointer select-none inline-flex items-center gap-1.5 text-[11px] font-bold text-sky-600 dark:text-sky-400 hover:text-sky-700 list-none">
-                <i class="fa-solid fa-circle-info"></i>${L('Details', 'التفاصيل')}${hasNote ? '<span class="inline-block w-2 h-2 rounded-full bg-amber-400" title="' + L('Technician notes', 'ملاحظات الفني') + '"></span>' : ''}
+                <i class="fa-solid fa-circle-info"></i>${L('Report', 'التقرير')}${hasNote ? '<span class="inline-block w-2 h-2 rounded-full bg-amber-400" title="' + L('Technician notes', 'ملاحظات الفني') + '"></span>' : ''}
             </summary>
             <div class="mt-2 space-y-1.5 text-[11px] text-center text-slate-500 dark:text-slate-400 min-w-[200px]">
                 <span class="block">${createdLine}</span>
@@ -5834,7 +5836,7 @@ function buildTaskRow(task, technicianUsers, canManageTasks) {
             </div>
         </td>
         <td class="p-4 text-center" data-label="${L('Assigned To','المسند إليه')}">${assignedCell}</td>
-        <td class="p-4 text-center" data-label="${L('Details','التفاصيل')}">${moreCell}</td>
+        <td class="p-4 text-center" data-label="${L('Report','التقرير')}">${moreCell}</td>
     </tr>
     `;
 }
@@ -5854,6 +5856,26 @@ function toggleOrderHistory(orderId) {
     if (expandedOrderRows.has(orderId)) expandedOrderRows.delete(orderId);
     else expandedOrderRows.add(orderId);
     renderAdminDashboard();
+}
+
+// Every task that belongs to one job (the job itself + each hand-off: replace piece, withdraw, workshop, return).
+// Each technician may have written their own note, so the report shows the notes of the whole chain.
+function getJobChainTasks(order, task) {
+    const seen = new Map();
+    const add = t => { if (t && !seen.has(t.id)) seen.set(t.id, t); };
+    add(task);
+    if (order && order.id && order.source !== 'arabi') state.tasks.filter(t => t.orderId === order.id).forEach(add);
+    let grew = true;
+    while (grew) {
+        grew = false;
+        state.tasks.forEach(t => { if (t.parentTaskId && seen.has(t.parentTaskId) && !seen.has(t.id)) { seen.set(t.id, t); grew = true; } });
+    }
+    return [...seen.values()].sort((a, b) => String(a.createdAt || a.createdDate || '').localeCompare(String(b.createdAt || b.createdDate || '')));
+}
+
+// Technician notes (text + photos) of the whole job, for the report
+function renderJobTechNotes(order, task) {
+    return getJobChainTasks(order, task).filter(techNoteHasContent).map(t => renderTechNoteView(t)).join('');
 }
 
 // Full details of one order: timeline on one side, info on the other
@@ -5899,6 +5921,7 @@ function buildOrderHistoryHtml(order) {
                 ${info(L('Address:', 'العنوان:'), escapeHtml(order.customerAddress || ''))}
                 ${info(L('Specs:', 'المواصفات:'), escapeHtml(order.specs || ''))}
                 ${info(L('Notes:', 'ملاحظات:'), escapeHtml(order.notes || ''))}
+                ${renderJobTechNotes(order, task)}
                 <div class="pt-1">${renderOrderFeedbackCell(order)}</div>
             </div>
         </div>`;
@@ -5932,7 +5955,7 @@ function buildArabiHistoryHtml(order, task) {
             ${current && current.status === 'Done' ? renderRepairPhotosIcon(current, true) : ''}
             ${current && current.completedAt ? `<span class="text-[11px] text-slate-400">${escapeHtml(formatDateTime(current.completedAt))}</span>` : ''}
         </div>
-        ${current && techNoteHasContent(current) ? `<div class="sm:col-span-2 lg:col-span-3">${renderTechNoteView(current)}</div>` : ''}
+        ${(() => { const notes = renderJobTechNotes(order, task); return notes ? `<div class="sm:col-span-2 lg:col-span-3">${notes}</div>` : ''; })()}
     </div>`;
 }
 
