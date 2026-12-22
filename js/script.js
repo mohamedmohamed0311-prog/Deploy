@@ -180,15 +180,14 @@ function cloudMergeById(remote, local, deletedSet, key) {
             const merged = Object.assign({}, l.repairPhotos);
             Object.keys(r.repairPhotos).forEach(slot => {
                 const rv = r.repairPhotos[slot], lv = merged[slot];
-                // Pair the serial and photo when a newer capture replaces an older cloud URL.
-                if (serialSlots.has(slot)) {
+                // Pair the readings and photo when a newer capture replaces an older cloud URL.
+                if (plateSlots.has(slot)) {
                     const a = l.repairSerials?.[slot], b = r.repairSerials?.[slot];
                     const localTime = a?.captured || 0, remoteTime = b?.captured || 0;
                     if (localTime > remoteTime && lv) return;
-                    if (remoteTime > localTime || (b && (!a || (b.manual && !a.manual) ||
-                        (b.manual === a.manual && b.updated > a.updated)))) {
+                    if (b) {
                         l.repairSerials ||= {};
-                        l.repairSerials[slot] = b;
+                        l.repairSerials[slot] = mergePhotoReadings(a, b);
                     }
                     if (remoteTime > localTime) { merged[slot] = rv; return; }
                 }
@@ -211,6 +210,15 @@ function cloudMergeById(remote, local, deletedSet, key) {
             const r = remoteById.get(l.id);
             if (!r || !r.techNotes) return;
             if (!l.techNotes || String(r.techNotes.at || '') > String(l.techNotes.at || '')) l.techNotes = r.techNotes;
+            const liveKeys = new Set(getTechNote(l).photoKeys);
+            for (const slot of Object.keys(l.repairSerials || {})) {
+                if (slot.startsWith('note-') && !liveKeys.has(slot)) delete l.repairSerials[slot];
+            }
+            for (const slot of liveKeys) {
+                if (!r.repairSerials?.[slot]) continue;
+                l.repairSerials ||= {};
+                l.repairSerials[slot] = mergePhotoReadings(l.repairSerials[slot], r.repairSerials[slot]);
+            }
         });
     }
     const merged = local.concat(extra);
@@ -9548,8 +9556,10 @@ window.closeOrderDetailsModal = closeOrderDetailsModal;
 
     function getTechNote(task) {
         const n = task && task.techNotes;
-        if (!n || typeof n !== 'object') return { text: '', photos: [], at: '', by: '' };
-        return { text: String(n.text || ''), photos: Array.isArray(n.photos) ? n.photos.filter(p => typeof p === 'string' && p) : [], at: n.at || '', by: n.by || '' };
+        if (!n || typeof n !== 'object') return { text: '', photos: [], photoKeys: [], at: '', by: '' };
+        const photos = Array.isArray(n.photos) ? n.photos.filter(p => typeof p === 'string' && p) : [];
+        const photoKeys = photos.map((src, i) => /^note-[a-z0-9-]+$/i.test(n.photoKeys?.[i]) ? n.photoKeys[i] : 'note-' + stableHash(src) + '-' + i);
+        return { text: String(n.text || ''), photos, photoKeys, at: n.at || '', by: n.by || '' };
     }
 
     function techNoteHasContent(task) {
@@ -9593,6 +9603,7 @@ window.closeOrderDetailsModal = closeOrderDetailsModal;
                 ${n.photos.map((p, i) => `
                     <span class="relative">
                         ${techNoteImgHtml(p, 'w-16 h-16 object-cover rounded-lg border border-amber-200 dark:border-amber-800 cursor-pointer bg-slate-100 dark:bg-slate-800')}
+                        ${plateField(task, n.photoKeys[i])}
                         <button type="button" onclick="removeTechNotePhoto('${task.id}', ${i})" class="absolute -top-1.5 -end-1.5 w-5 h-5 rounded-full bg-red-500 text-white text-[9px] flex items-center justify-center shadow"><i class="fa-solid fa-xmark"></i></button>
                     </span>`).join('')}
                 ${n.photos.length < TECH_NOTE_MAX_PHOTOS ? `
@@ -9613,7 +9624,7 @@ window.closeOrderDetailsModal = closeOrderDetailsModal;
         <div class="rounded-lg bg-amber-50 dark:bg-amber-950/20 border border-amber-100 dark:border-amber-900 p-2 mt-1.5 space-y-1.5 text-[11px]">
             <span class="block text-[9px] font-extrabold uppercase text-amber-700 dark:text-amber-400"><i class="fa-regular fa-note-sticky me-1"></i>${L('Technician notes', 'ملاحظات الفني')}${who ? ' · ' + escapeHtml(who) : ''}</span>
             ${n.text ? `<span dir="auto" class="block whitespace-pre-wrap text-slate-700 dark:text-slate-200">${escapeHtml(n.text)}</span>` : ''}
-            ${n.photos.length ? `<span class="flex flex-wrap gap-1.5">${n.photos.map(p => techNoteImgHtml(p, 'w-14 h-14 object-cover rounded-lg border border-amber-200 dark:border-amber-800 cursor-pointer bg-slate-100 dark:bg-slate-800')).join('')}</span>` : ''}
+            ${n.photos.length ? `<span class="flex flex-wrap gap-1.5">${n.photos.map((p, i) => `<span class="block max-w-48">${techNoteImgHtml(p, 'w-14 h-14 object-cover rounded-lg border border-amber-200 dark:border-amber-800 cursor-pointer bg-slate-100 dark:bg-slate-800')}${plateField(task, n.photoKeys[i])}</span>`).join('')}</span>` : ''}
         </div>`;
     }
 
@@ -9638,13 +9649,15 @@ window.closeOrderDetailsModal = closeOrderDetailsModal;
             return;
         }
         try {
-            const full = await readImageFileAsDataUrl(file, 1000, 0.8);
+            const full = await readImageFileAsDataUrl(file, 1600, 0.92);
             const small = await shrinkDataUrl(full, 640, 0.5); // compact copy saved in the shared task record
             const note = getTechNote(task);
-            task.techNotes = { ...note, photos: [...note.photos, small], at: new Date().toISOString(), by: state.currentUser ? state.currentUser.username : note.by };
+            const photoKey = 'note-' + Date.now() + '-' + Math.random().toString(36).slice(2);
+            task.techNotes = { ...note, photoKeys: [...note.photoKeys, photoKey], photos: [...note.photos, small], at: new Date().toISOString(), by: state.currentUser ? state.currentUser.username : note.by };
             try { saveState(); } catch (e) { console.warn('[Tech note] local save failed:', e); }
             refreshAfterTechNoteChange();
-            uploadTechNotePhotoToCloud(taskId, small, full);
+            scanPlate(taskId, photoKey, full);
+            uploadTechNotePhotoToCloud(taskId, photoKey, full);
         } catch (err) {
             console.warn('[Tech note] photo failed:', err);
             showToast(L('Could not save the photo. Please take it again.', 'تعذر حفظ الصورة. يرجى التقاطها مرة أخرى.'), 'error');
@@ -9652,7 +9665,7 @@ window.closeOrderDetailsModal = closeOrderDetailsModal;
     }
 
     // Replaces the compact copy with a public link once the upload works. If it fails the compact copy stays visible.
-    async function uploadTechNotePhotoToCloud(taskId, small, full) {
+    async function uploadTechNotePhotoToCloud(taskId, photoKey, full) {
         if (typeof supabaseClient === 'undefined' || !supabaseClient) return;
         try {
             const blob = await (await fetch(full)).blob();
@@ -9665,7 +9678,7 @@ window.closeOrderDetailsModal = closeOrderDetailsModal;
             const task = state.tasks.find(t => t.id === taskId);
             if (!task) return;
             const note = getTechNote(task);
-            const idx = note.photos.indexOf(small);
+            const idx = note.photoKeys.indexOf(photoKey);
             if (idx < 0) return;
             const photos = note.photos.slice();
             photos[idx] = url;
@@ -9682,7 +9695,10 @@ window.closeOrderDetailsModal = closeOrderDetailsModal;
         if (!task) return;
         const note = getTechNote(task);
         if (index < 0 || index >= note.photos.length) return;
-        task.techNotes = { ...note, photos: note.photos.filter((_, i) => i !== index), at: new Date().toISOString() };
+        const photoKey = note.photoKeys[index];
+        plateScans.delete(repairPhotoDbKey(taskId, photoKey));
+        if (task.repairSerials) delete task.repairSerials[photoKey];
+        task.techNotes = { ...note, photoKeys: note.photoKeys.filter((_, i) => i !== index), photos: note.photos.filter((_, i) => i !== index), at: new Date().toISOString() };
         saveState();
         refreshAfterTechNoteChange();
     }
@@ -9708,37 +9724,65 @@ function repairPhotoSlots(task) {
     return isNonAcAppliance(task) ? APPLIANCE_PHOTO_SLOTS : REPAIR_PHOTO_SLOTS;
 }
 
-// Read serial plates on the device. Only the existing repair-photo upload sends images.
-const serialSlots = new Set(['serial', 'fanSerial', 'compressorSerial']);
-const serialScans = new Map();
+// Keep legacy repairSerials.value as the serial; each image also has an independent model.
+const plateSlots = new Set([...REPAIR_PHOTO_SLOTS, ...APPLIANCE_PHOTO_SLOTS].map(([slot]) => slot));
+const plateFields = [
+    { key: 'value', manual: 'manual', time: 'updated', title: ['Serial', 'الرقم التسلسلي'] },
+    { key: 'model', manual: 'modelManual', time: 'modelUpdated', title: ['Model', 'الموديل'] }
+];
+
+function mergePhotoReadings(local, remote) {
+    if (!local || !remote) return local || remote;
+    if ((local.captured || 0) !== (remote.captured || 0)) return (local.captured || 0) > (remote.captured || 0) ? local : remote;
+    const result = { ...local };
+    for (const {key, manual, time} of plateFields) {
+        if (remote[key] === undefined) continue;
+        if (local[key] === undefined || (remote[manual] && !local[manual]) ||
+            (!!remote[manual] === !!local[manual] && (remote[time] || 0) > (local[time] || 0))) {
+            result[key] = remote[key];
+            result[manual] = !!remote[manual];
+            result[time] = remote[time] || 0;
+        }
+    }
+    return result;
+}
+
+const plateScans = new Map();
 const photoSelections = new Map();
 let ocrQueue = Promise.resolve();
 let ocrWorker, ocrIdleTimer;
 
-function serialFromText(raw) {
-    const lines = toAsciiDigits(String(raw || '')).toUpperCase().split(/[\r\n]+/).map(s => s.trim()).filter(Boolean);
-    const marker = /\b(?:SERIAL(?:\s*(?:NUMBER|NO\.?|NUM|#))?|S\s*[./\\-]\s*N|SN|S\.?N\.?O)(?=[\s.:#=-]|$)/;
-    function code(line) {
-        const token = (line.replace(/^[\s.:#=-]+/, '').match(/^[A-Z0-9][A-Z0-9./_-]{3,46}[A-Z0-9]/) || [])[0];
-        return token && /\d/.test(token) && !/^(?:MODEL|VOLTAGE|POWER|DATE|RATED|PART|TYPE)|^\d{4}[-/]\d{1,2}[-/]\d{1,2}$/.test(token) ? token : '';
+function plateFromText(raw, slot) {
+    const lines = toAsciiDigits(raw).toUpperCase().split(/[\r\n]+/).map(s => s.trim()).filter(Boolean);
+    const label = /\b(MODEL(?:\s*CODE)?|MOD\.?|M\s*[/.-]\s*N|SERIAL|S\s*[/.-]\s*N|SN|SNO)(?:\s*(?:NUMBER|NO\.?|NUM|#))?(?=[\s.:#=-]|$)/g;
+    const found = { model: new Set(), value: new Set() };
+    function add(field, text) {
+        const clean = text.trim().replace(/^[\s.:#=-]+/, '');
+        const code = clean.match(/^[A-Z0-9][A-Z0-9./_()+-]{2,46}[A-Z0-9)](?=$|[\s,;|])/i)?.[0];
+        if (!code || !/\d/.test(code) || /^(?:MODEL|VOLTAGE|POWER|DATE|RATED|PART|TYPE)|^\d{4}[-/]\d{1,2}[-/]\d{1,2}$|^\d+(?:V|HZ|KW|W|KG|BTU)$/.test(code)) return;
+        if (/^\s+\d/.test(clean.slice(code.length))) return;
+        found[field].add(code);
     }
-    const found = new Set();
+    let labeled = false;
     lines.forEach((line, i) => {
-        const label = marker.exec(line);
-        if (!label) return;
-        const rest = line.slice(label.index + label[0].length).replace(/^[\s.:#=-]+/, '');
-        const candidate = rest || lines[i + 1] || '';
-        // Do not silently truncate a serial split into multiple numeric groups.
-        const value = /^[A-Z0-9._/-]+\s+[A-Z0-9-]*\d/.test(candidate) ? '' : code(candidate);
-        if (value) found.add(value);
+        const markers = [...line.matchAll(label)];
+        markers.forEach((m, j) => {
+            labeled = true;
+            const part = line.slice(m.index + m[0].length, markers[j+1]?.index).replace(/^[\s.:#=-]+/, '');
+            const next = lines[i+1] || '';
+            const candidate = part || (j === markers.length-1 && !next.match(label) ? next : '');
+            add(m[1][0] === 'M' ? 'model' : 'value', candidate);
+        });
     });
-    if (found.size) return found.size === 1 ? [...found][0] : '';
-    // A tightly cropped plate may contain just one code, without its label.
-    if (lines.length === 1 && /^[A-Z0-9._/-]{7,48}$/.test(lines[0])) return code(lines[0]);
-    return '';
+    // Only infer the kind for a single cropped code in a dedicated capture slot.
+    if (!labeled && plateSlots.has(slot) && lines.length === 1 && /^[A-Z0-9._/-]{7,48}$/.test(lines[0]))
+        add(/model$/i.test(slot) ? 'model' : 'value', lines[0]);
+    const result = {};
+    for (const [key, codes] of Object.entries(found)) if (codes.size === 1) result[key] = [...codes][0];
+    return result;
 }
 
-async function recognizeSerial(image) {
+async function recognizePlate(image, slot) {
     clearTimeout(ocrIdleTimer);
     let deadline;
     const work = async () => {
@@ -9758,7 +9802,7 @@ async function recognizeSerial(image) {
         }
         if (expired) return '';
         const result = await ocrWorker.recognize(image);
-        return serialFromText(result.data.text);
+        return plateFromText(result.data.text, slot);
     };
     let expired = false;
     function release() {
@@ -9779,88 +9823,103 @@ async function recognizeSerial(image) {
     }
 }
 
-function canChangeSerial(task) {
+function canChangePlate(task) {
     const u = state.currentUser;
     return u && (isTopAdmin(u.role) || u.role === 'hr' ||
         (u.role === 'technician' && isTaskAssignedTo(task, u.username)));
 }
 
-function serialField(task, slot, summary = false) {
-    if (!serialSlots.has(slot) || !task.repairPhotos?.[slot]) return '';
-    const record = task.repairSerials?.[slot];
-    const scanning = serialScans.has(repairPhotoDbKey(task.id, slot));
-    const value = record?.value || '';
-    const label = repairPhotoSlots(task).find(([k]) => k === slot)?.[1];
-    if (!label) return '';
-    const status = scanning ? L('Reading…', 'جاري القراءة…') :
-        value ? (record.manual ? L('Confirmed', 'تم التأكيد') : L('Auto · check', 'تلقائي · راجع الرقم')) :
-        L('Needs review', 'يحتاج مراجعة');
-    const actions = !summary && canChangeSerial(task) ?
-        '<span class="flex flex-wrap gap-2 justify-center mt-1">' +
-        '<button type="button" class="text-sky-600 font-bold underline py-1" onclick="editRepairSerial(\'' + task.id + '\',\'' + slot + '\')">' +
-        (value ? L('Check / edit', 'مراجعة وتعديل') : L('Enter serial', 'إدخال الرقم')) + '</button>' +
-        (!scanning && !value ? '<button type="button" class="text-sky-600 font-bold underline py-1" onclick="scanRepairSerial(\'' + task.id + '\',\'' + slot + '\')">' + L('Scan', 'قراءة') + '</button>' : '') + '</span>' : '';
-    return '<span data-serial-field="' + escapeHtml(task.id + ':' + slot) + '" data-summary="' + Number(summary) + '" class="block mt-1 text-xs normal-case break-all">' +
-        (summary ? '<span class="block text-[10px] font-bold">' + L(...label) + '</span>' : '') +
-        (value ? '<bdi dir="ltr" class="block font-mono font-bold select-all">' + escapeHtml(value) + '</bdi>' : '') +
-        '<span class="text-[10px] text-slate-500 dark:text-slate-300">' + status + '</span>' + actions + '</span>';
+function plateSource(task, slot) {
+    if (plateSlots.has(slot)) return task.repairPhotos?.[slot];
+    const note = getTechNote(task);
+    return note.photos[note.photoKeys.indexOf(slot)];
 }
 
-function refreshSerialFields(task, slot) {
+function plateField(task, slot, summary = false) {
+    if (!plateSource(task, slot)) return '';
+    const reading = task.repairSerials?.[slot] || {};
+    const scanning = plateScans.has(repairPhotoDbKey(task.id, slot));
+    const label = repairPhotoSlots(task).find(([k]) => k === slot)?.[1];
+    const editable = !summary && canChangePlate(task);
+    const details = plateFields.map(({key, manual, title}) => {
+        const value = reading[key];
+        if (!value && !editable) return '';
+        const caption = value ? L(...title) : L('Add ' + title[0].toLowerCase(), 'إضافة ' + title[1]);
+        const content = `<span class="font-bold">${caption}</span>
+            ${value ? `<bdi dir="ltr" class="block font-mono font-bold select-all">${escapeHtml(value)}</bdi>
+            <small>${reading[manual] ? L('Confirmed','تم التأكيد') : L('Auto · check','تلقائي · راجع')}</small>` : ''}`;
+        return editable ? `<button type="button" class="block text-sky-600 py-1 w-full" onclick="editPlateField('${task.id}','${slot}','${key}')">${content} <i class="fa-solid fa-pen text-[10px]"></i></button>`
+            : `<span class="block">${content}</span>`;
+    }).join('');
+    const status = scanning ? L('Reading…','جاري القراءة…') : !reading.value && !reading.model ? L('Needs review','يحتاج مراجعة') : '';
+    return `<span data-serial-field="${escapeHtml(task.id + ':' + slot)}" data-summary="${Number(summary)}" class="block mt-1 text-xs normal-case break-words">
+        ${summary && label && (details || scanning) ? `<span class="block font-bold">${L(...label)}</span>` : ''}
+        ${details}${!summary || scanning ? status : ''}
+        ${editable && !scanning ? `<button type="button" class="block w-full text-sky-600 underline py-1" onclick="scanPlate('${task.id}','${slot}')">${L('Scan photo','قراءة الصورة')}</button>` : ''}
+    </span>`;
+}
+
+function refreshPlate(task, slot) {
     document.querySelectorAll('[data-serial-field]').forEach(el => {
         if (el.dataset.serialField === task.id + ':' + slot)
-            el.outerHTML = serialField(task, slot, el.dataset.summary === '1');
+            el.outerHTML = plateField(task, slot, el.dataset.summary === '1');
     });
 }
 
-function storeSerial(task, slot, value, manual) {
+function savePlate(task, slot, values, manual) {
     task.repairSerials ||= {};
     const old = task.repairSerials[slot];
-    task.repairSerials[slot] = { captured: old?.captured || 0, updated: Date.now(), value, manual };
-    try {
-        localStorage.setItem('ca_tasks', JSON.stringify(state.tasks));
-    } catch {
-        task.repairSerials[slot] = old;
-        showToast(L('Serial could not be saved. Please retry.', 'تعذر حفظ الرقم. حاول مرة أخرى.'), 'error');
+    const record = { ...old };
+    for (const field of plateFields) {
+        if (values[field.key] === undefined || (!manual && record[field.manual])) continue;
+        record[field.key] = values[field.key];
+        record[field.manual] = manual;
+        record[field.time] = Math.max(Date.now(), (record[field.time] || 0) + 1);
     }
-    refreshSerialFields(task, slot);
+    task.repairSerials[slot] = record;
+    try { localStorage.setItem('ca_tasks', JSON.stringify(state.tasks)); }
+    catch {
+        task.repairSerials[slot] = old;
+        showToast(L('Could not save the reading. Please retry.', 'تعذر حفظ البيانات. حاول مرة أخرى.'), 'error');
+    }
+    refreshPlate(task, slot);
 }
 
-function editRepairSerial(id, slot) {
+function editPlateField(id, slot, key) {
     const task = state.tasks.find(t => t.id === id);
-    if (!task || !serialSlots.has(slot) || !task.repairPhotos?.[slot] || !canChangeSerial(task)) return;
-    const entered = prompt(L('Check the serial against the photo', 'راجع الرقم التسلسلي مع الصورة'), task.repairSerials?.[slot]?.value || '');
+    const field = plateFields.find(f => f.key === key);
+    if (!task || !field || !plateSource(task, slot) || !canChangePlate(task)) return;
+    const entered = prompt(L(...field.title), task.repairSerials?.[slot]?.[key] || '');
     if (entered === null) return;
     const value = toAsciiDigits(entered).trim();
-    if (value && !/^[a-zA-Z0-9 ._/-]{1,64}$/.test(value)) {
-        showToast(L('Check the serial format.', 'راجع صيغة الرقم التسلسلي.'), 'error');
+    if (value && !/^[a-zA-Z0-9 ._()+/-]{1,64}$/.test(value)) {
+        showToast(L('Check the format.', 'راجع الصيغة.'), 'error');
         return;
     }
-    serialScans.delete(repairPhotoDbKey(id, slot));
-    storeSerial(task, slot, value, !!value);
+    savePlate(task, slot, { [key]: value }, true);
 }
 
-function scanRepairSerial(id, slot, image) {
+function scanPlate(id, slot, image) {
     const task = state.tasks.find(t => t.id === id);
-    if (!task || !serialSlots.has(slot) || !canChangeSerial(task)) return;
-    const source = image || task.repairPhotos?.[slot];
+    if (!task || !plateSource(task, slot) || !canChangePlate(task)) return;
+    const source = image || plateSource(task, slot);
     if (typeof source !== 'string' || !/^(data:image\/|https:\/\/)/i.test(source)) return;
     const key = repairPhotoDbKey(id, slot);
     const scan = Symbol();
     const captured = task.repairSerials?.[slot]?.captured || 0;
-    serialScans.set(key, scan);
-    refreshSerialFields(task, slot);
+    plateScans.set(key, scan);
+    refreshPlate(task, slot);
     ocrQueue = ocrQueue.catch(() => {}).then(async () => {
-        if (serialScans.get(key) !== scan) return;
-        const value = await recognizeSerial(source);
-        if (serialScans.get(key) !== scan) return;
-        serialScans.delete(key);
+        if (plateScans.get(key) !== scan) return;
+        const values = await recognizePlate(source, slot);
+        if (plateScans.get(key) !== scan) return;
+        plateScans.delete(key);
         const current = state.tasks.find(t => t.id === id);
-        if (!current) return;
-        const record = current.repairSerials?.[slot];
-        if (value && canChangeSerial(current) && (record?.captured || 0) === captured &&
-            !record?.manual && (captured || current.repairPhotos?.[slot] === source)) storeSerial(current, slot, value, false);
-        else refreshSerialFields(current, slot);
+        if (!current || !plateSource(current, slot)) return;
+        const same = (current.repairSerials?.[slot]?.captured || 0) === captured;
+        if (same && values && Object.keys(values).length && canChangePlate(current) &&
+            (captured || !plateSlots.has(slot) || plateSource(current, slot) === source)) savePlate(current, slot, values, false);
+        else refreshPlate(current, slot);
     });
     return ocrQueue;
 }
@@ -9959,7 +10018,7 @@ function scanRepairSerial(id, slot, image) {
         const count = getRepairPhotoCount(task);
         const pending = repairPhotoSlots(task).filter(([slot]) => (task.repairPhotos || {})[slot] === true).length;
         if (!count && !pending) return '';
-        const serials = repairPhotoSlots(task).map(([slot]) => serialField(task, slot, true)).join('');
+        const serials = repairPhotoSlots(task).map(([slot]) => plateField(task, slot, true)).join('');
         const photoLabel = count ? `${L('Photos', 'الصور')} (${count})` : L('Photos awaiting sync', 'صور بانتظار المزامنة');
         if (compact) {
             return `<button type="button" onclick="openPhotoViewerModal('${task.id}')"
@@ -10003,7 +10062,7 @@ function scanRepairSerial(id, slot, image) {
                         ${repairPhotoImgHtml(taskId, key, 'w-full h-32 object-cover rounded-xl border border-slate-200 dark:border-slate-700 hover:opacity-90 transition bg-slate-100 dark:bg-slate-800', photos[key])}
                     </button>
                     <span class="block text-[10px] font-bold text-slate-400 text-center">${escapeHtml(L(lbl[0], lbl[1]))}</span>
-                    ${serialField(task, key)}
+                    ${plateField(task, key)}
                 </div>` : '').join('')}
         </div>`;
         }
@@ -10029,7 +10088,7 @@ function scanRepairSerial(id, slot, image) {
             </button>
             ${repairPhotoImgHtml(taskId, key, 'w-full max-h-[65vh] object-contain rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950', photos[key])}
             <span class="block text-[11px] font-bold text-slate-400 text-center">${escapeHtml(L(lbl[0], lbl[1]))}</span>
-                    ${serialField(task, key)}
+                    ${plateField(task, key)}
         </div>`;
         }
     }
@@ -10057,7 +10116,7 @@ function scanRepairSerial(id, slot, image) {
                 <div class="space-y-1.5 p-2 bg-white dark:bg-slate-900 rounded-lg border border-slate-200 dark:border-slate-800 shadow-sm">
                     <span class="block font-bold text-slate-600 dark:text-slate-300 truncate">${escapeHtml(L(lbl[0], lbl[1]))}</span>
                     ${photos[key] ? repairPhotoImgHtml(task.id, key, 'w-full h-16 object-cover rounded-lg border border-emerald-300 dark:border-emerald-700 mb-1 bg-slate-100 dark:bg-slate-800', photos[key]) : ''}
-                    ${serialSlots.has(key) && !photos[key] ? `<span class="block text-slate-500">${L('Fill the frame with the S/N label. Avoid glare.', 'قرّب الكاميرا من الرقم التسلسلي وتجنب انعكاس الضوء.')}</span>` : serialField(task, key)}
+                    ${plateSlots.has(key) && !photos[key] ? `<span class="block text-slate-500">${L('Keep the model and serial in focus.', 'صوّر الموديل والرقم التسلسلي بوضوح.')}</span>` : plateField(task, key)}
                     ${photos[key] === true ? `<span class="block text-amber-600">${L('Waiting for upload from this phone', 'بانتظار رفع الصورة من الهاتف')}</span>` :
                         (typeof photos[key] === 'string' && photos[key].startsWith('data:image/') ? `<span class="block text-amber-600">${L('Preview saved; cloud sync pending', 'النسخة المصغرة محفوظة؛ رفع السحابة معلق')}</span>` :
                         (typeof photos[key] === 'string' && photos[key].startsWith('https://') ? `<span class="block text-emerald-600">${L('Uploaded', 'تم الرفع')}</span>` : ''))}
@@ -10087,10 +10146,10 @@ function scanRepairSerial(id, slot, image) {
         const selection = Symbol();
         photoSelections.set(photoKey, selection);
         try {
-            const dataUrl = await readImageFileAsDataUrl(file, serialSlots.has(key) ? 1600 : 1000, serialSlots.has(key) ? 0.92 : 0.80);
+            const dataUrl = await readImageFileAsDataUrl(file, plateSlots.has(key) ? 1600 : 1000, plateSlots.has(key) ? 0.92 : 0.80);
             if (photoSelections.get(photoKey) !== selection) return;
             repairPhotoCache[repairPhotoDbKey(taskId, key)] = dataUrl;
-            const captured = serialSlots.has(key) ? Math.max(Date.now(), (target.repairSerials?.[key]?.captured || 0) + 1) : undefined;
+            const captured = plateSlots.has(key) ? Math.max(Date.now(), (target.repairSerials?.[key]?.captured || 0) + 1) : undefined;
             // Store the capture version with the backup so a retry can't upload a previous serial plate.
             await saveRepairPhotoToDb(taskId, key, dataUrl, captured).catch(err => {
                 console.warn('[Repair photo] IndexedDB backup failed:', err);
@@ -10099,10 +10158,10 @@ function scanRepairSerial(id, slot, image) {
             const task = state.tasks.find(t => t.id === taskId);
             if (!task || photoSelections.get(photoKey) !== selection) return;
             task.repairPhotos = { ...(task.repairPhotos || {}), [key]: small };
-            if (serialSlots.has(key)) {
+            if (plateSlots.has(key)) {
                 task.repairSerials ||= {};
                 task.repairSerials[key] = { captured, updated: captured, value: '', manual: false };
-                scanRepairSerial(taskId, key, dataUrl);
+                scanPlate(taskId, key, dataUrl);
             }
             try { saveState(); }
             catch (storageError) {
