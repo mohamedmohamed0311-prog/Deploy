@@ -9782,7 +9782,29 @@ function plateFromText(raw, slot) {
     return result;
 }
 
-async function recognizePlate(image, slot) {
+// Work on a temporary high-contrast copy; the uploaded photo stays unchanged.
+function plateCanvas(img, rect) {
+    const x = rect?.x || 0, y = rect?.y || 0;
+    const w = rect?.w || img.naturalWidth, h = rect?.h || img.naturalHeight;
+    const scale = Math.min(4, 2200 / Math.max(w, h));
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(w * scale));
+    canvas.height = Math.max(1, Math.round(h * scale));
+    const ctx = canvas.getContext('2d');
+    ctx.filter = 'grayscale(1) contrast(145%)';
+    ctx.drawImage(img, x, y, w, h, 0, 0, canvas.width, canvas.height);
+    return canvas.toDataURL('image/png');
+}
+
+async function loadPlateImage(src) {
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.src = src;
+    await img.decode();
+    return img;
+}
+
+async function recognizePlate(image, slot, enhance = false) {
     clearTimeout(ocrIdleTimer);
     let deadline;
     const work = async () => {
@@ -9801,7 +9823,12 @@ async function recognizePlate(image, slot) {
             await worker.setParameters({ tessedit_pageseg_mode: '11' });
         }
         if (expired) return '';
-        const result = await ocrWorker.recognize(image);
+        let input = image;
+        if (enhance) {
+            try { input = plateCanvas(await loadPlateImage(image)); } catch { /* Try the original. */ }
+        }
+        if (expired) return null;
+        const result = await ocrWorker.recognize(input);
         return plateFromText(result.data.text, slot);
     };
     let expired = false;
@@ -9816,7 +9843,7 @@ async function recognizePlate(image, slot) {
     } catch (e) {
         expired = true;
         release();
-        return '';
+        return null;
     } finally {
         clearTimeout(deadline);
         ocrIdleTimer = setTimeout(release, 45000);
@@ -9833,6 +9860,36 @@ function plateSource(task, slot) {
     if (plateSlots.has(slot)) return task.repairPhotos?.[slot];
     const note = getTechNote(task);
     return note.photos[note.photoKeys.indexOf(slot)];
+}
+
+const plateFailures = new Set();
+const viewerScans = new Map();
+
+function viewerReading(task, slot) {
+    const key = repairPhotoDbKey(task.id, slot);
+    const reading = task.repairSerials?.[slot] || {};
+    const scanning = plateScans.has(key);
+    const pending = plateSource(task, slot) === true;
+    const editable = canChangePlate(task);
+    const fields = plateFields.map(field => {
+        const value = reading[field.key];
+        const status = value ? (reading[field.manual] ? L('Confirmed','مؤكد') : L('Check reading','راجع القراءة')) : '';
+        const display = value || (scanning ? L('Reading…','جاري القراءة…') : L('Not detected','لم يُقرأ'));
+        return `<div class="pv-field">
+            <div><span>${L(...field.title)}</span>
+                ${editable ? `<button type="button" onclick="editPlateField('${task.id}','${slot}','${field.key}')">${value ? L('Edit','تعديل') : L('Enter','إدخال')}</button>` : ''}
+            </div>
+            <bdi dir="ltr" class="${value ? 'pv-code' : 'pv-empty'}">${escapeHtml(display)}</bdi>
+            ${status ? `<small>${status}</small>` : ''}
+        </div>`;
+    }).join('');
+    const message = pending ? L('Awaiting upload','في انتظار رفع الصورة') : scanning ? L('Scanning photo…','جاري فحص الصورة…') :
+        plateFailures.has(key) ? L('Scan unavailable. Retry or enter manually.', 'تعذرت القراءة. أعد المحاولة أو أدخل البيانات يدوياً.') : '';
+    return `<div data-serial-field="${escapeHtml(task.id+':'+slot)}" data-viewer="1" class="pv-readings">
+        ${fields}
+        <div class="pv-tools" aria-live="polite">${message ? `<small>${message}</small>` : ''}
+        ${editable && !scanning && !pending ? `<button type="button" onclick="scanPlate('${task.id}','${slot}',null,true)"><i class="fa-solid fa-expand"></i> ${L('Rescan','إعادة القراءة')}</button>` : ''}</div>
+    </div>`;
 }
 
 function plateField(task, slot, summary = false) {
@@ -9862,7 +9919,7 @@ function plateField(task, slot, summary = false) {
 function refreshPlate(task, slot) {
     document.querySelectorAll('[data-serial-field]').forEach(el => {
         if (el.dataset.serialField === task.id + ':' + slot)
-            el.outerHTML = plateField(task, slot, el.dataset.summary === '1');
+            el.outerHTML = el.dataset.viewer ? viewerReading(task, slot) : plateField(task, slot, el.dataset.summary === '1');
     });
 }
 
@@ -9899,7 +9956,7 @@ function editPlateField(id, slot, key) {
     savePlate(task, slot, { [key]: value }, true);
 }
 
-function scanPlate(id, slot, image) {
+function scanPlate(id, slot, image, enhance = false, onlyMissing = false) {
     const task = state.tasks.find(t => t.id === id);
     if (!task || !plateSource(task, slot) || !canChangePlate(task)) return;
     const source = image || plateSource(task, slot);
@@ -9907,18 +9964,25 @@ function scanPlate(id, slot, image) {
     const key = repairPhotoDbKey(id, slot);
     const scan = Symbol();
     const captured = task.repairSerials?.[slot]?.captured || 0;
+    const original = plateSource(task, slot);
+    plateFailures.delete(key);
     plateScans.set(key, scan);
     refreshPlate(task, slot);
     ocrQueue = ocrQueue.catch(() => {}).then(async () => {
         if (plateScans.get(key) !== scan) return;
-        const values = await recognizePlate(source, slot);
+        const values = await recognizePlate(source, slot, enhance);
         if (plateScans.get(key) !== scan) return;
         plateScans.delete(key);
         const current = state.tasks.find(t => t.id === id);
         if (!current || !plateSource(current, slot)) return;
-        const same = (current.repairSerials?.[slot]?.captured || 0) === captured;
+        const record = current.repairSerials?.[slot];
+        const same = (record?.captured || 0) === captured;
+        if (values === null) plateFailures.add(key);
+        if (values && onlyMissing) {
+            for (const field of plateFields) if (record?.[field.key]) delete values[field.key];
+        }
         if (same && values && Object.keys(values).length && canChangePlate(current) &&
-            (captured || !plateSlots.has(slot) || plateSource(current, slot) === source)) savePlate(current, slot, values, false);
+            (captured || !plateSlots.has(slot) || plateSource(current, slot) === original)) savePlate(current, slot, values, false);
         else refreshPlate(current, slot);
     });
     return ocrQueue;
@@ -10044,6 +10108,18 @@ function scanPlate(id, slot, image) {
         renderPhotoViewerGrid(taskId);
         const modal = document.getElementById('photoViewerModal');
         if (modal) modal.classList.remove('hidden');
+        const task = state.tasks.find(t => t.id === taskId);
+        if (!task || !canChangePlate(task)) return;
+        for (const [slot] of repairPhotoSlots(task)) {
+            const src = task.repairPhotos?.[slot];
+            const key = repairPhotoDbKey(taskId, slot);
+            const record = task.repairSerials?.[slot];
+            if (typeof src !== 'string' || plateScans.has(key) || (record?.value && record?.model)) continue;
+            const version = record?.captured || stableHash(src);
+            if (viewerScans.get(key) === version) continue;
+            viewerScans.set(key, version);
+            scanPlate(taskId, slot, null, true, true);
+        }
     }
 
     function renderPhotoViewerGrid(taskId) {
@@ -10055,17 +10131,64 @@ function scanPlate(id, slot, image) {
         const body = document.getElementById('photoViewerBody');
         if (body) {
             body.innerHTML = `
-        <div class="grid grid-cols-2 ${isNonAcAppliance(task) ? '' : 'sm:grid-cols-4'} gap-3">
+        <div class="pv-grid">
             ${repairPhotoSlots(task).map(([key, lbl]) => photos[key] ? `
-                <div class="space-y-1">
-                    <button type="button" onclick="renderPhotoZoom('${key}')" class="block w-full">
-                        ${repairPhotoImgHtml(taskId, key, 'w-full h-32 object-cover rounded-xl border border-slate-200 dark:border-slate-700 hover:opacity-90 transition bg-slate-100 dark:bg-slate-800', photos[key])}
+                <article class="pv-card">
+                    <button type="button" onclick="renderPhotoZoom('${key}')" class="pv-photo">
+                        ${repairPhotoImgHtml(taskId, key, 'pv-image', photos[key])}
+                        <span><i class="fa-solid fa-magnifying-glass-plus"></i> ${L('Enlarge','تكبير')}</span>
                     </button>
-                    <span class="block text-[10px] font-bold text-slate-400 text-center">${escapeHtml(L(lbl[0], lbl[1]))}</span>
-                    ${plateField(task, key)}
-                </div>` : '').join('')}
+                    <div class="pv-info">
+                        <h4>${escapeHtml(L(...lbl))}</h4>
+                        ${viewerReading(task, key)}
+                    </div>
+                </article>` : '').join('')}
         </div>`;
         }
+    }
+
+    function enablePlateCrop(task, slot) {
+        const frame = document.getElementById('plateCrop');
+        const img = frame?.querySelector('img');
+        if (!img || !canChangePlate(task)) return;
+        const selection = frame.querySelector('span');
+        const point = e => {
+            const b = img.getBoundingClientRect();
+            return [Math.min(1, Math.max(0, (e.clientX-b.left)/b.width)), Math.min(1, Math.max(0, (e.clientY-b.top)/b.height))];
+        };
+        let start;
+        frame.onpointerdown = e => {
+            if (!e.isPrimary || !img.naturalWidth) return;
+            frame.setPointerCapture(e.pointerId);
+            start = point(e);
+            selection.hidden = true;
+        };
+        frame.onpointermove = e => {
+            if (!start || !e.isPrimary) return;
+            const [x,y] = point(e);
+            selection.hidden = false;
+            Object.assign(selection.style, { left: Math.min(x,start[0])*100+'%', top: Math.min(y,start[1])*100+'%',
+                width: Math.abs(x-start[0])*100+'%', height: Math.abs(y-start[1])*100+'%' });
+        };
+        frame.onpointercancel = () => { start = null; selection.hidden = true; };
+        frame.onpointerup = async e => {
+            if (!start || !e.isPrimary) return;
+            const [x,y] = point(e), [a,b] = start;
+            start = null;
+            const w = Math.abs(x-a), h = Math.abs(y-b);
+            if (w*img.naturalWidth < 24 || h*img.naturalHeight < 8) { selection.hidden = true; return; }
+            const original = plateSource(task, slot);
+            try {
+                const src = await loadPlateImage(img.src);
+                const current = state.tasks.find(t => t.id === task.id);
+                if (!current || plateSource(current, slot) !== original || !frame.isConnected) return;
+                const crop = plateCanvas(src, { x: Math.min(x,a)*src.naturalWidth, y: Math.min(y,b)*src.naturalHeight,
+                    w: w*src.naturalWidth, h: h*src.naturalHeight });
+                scanPlate(task.id, slot, crop);
+            } catch {
+                showToast(L('Could not read the selection. Enter the number manually.', 'تعذرت قراءة الجزء المحدد. أدخل الرقم يدوياً.'), 'error');
+            }
+        };
     }
 
     // Swaps the modal body to a single, large view of one photo, with a Back
@@ -10086,10 +10209,15 @@ function scanPlate(id, slot, image) {
                 class="inline-flex items-center gap-1.5 text-[11px] font-bold text-sky-500 hover:text-sky-600 hover:underline">
                 <i class="fa-solid fa-arrow-left"></i> ${L('Back to all photos', 'الرجوع لكل الصور')}
             </button>
-            ${repairPhotoImgHtml(taskId, key, 'w-full max-h-[65vh] object-contain rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950', photos[key])}
-            <span class="block text-[11px] font-bold text-slate-400 text-center">${escapeHtml(L(lbl[0], lbl[1]))}</span>
-                    ${plateField(task, key)}
+            <div class="pv-zoom">
+                <div>
+                    <div id="plateCrop">${repairPhotoImgHtml(taskId, key, 'pv-large', photos[key])}<span hidden></span></div>
+                    ${canChangePlate(task) ? `<p class="pv-hint">${L('Drag a box around the label to scan that area.', 'اسحب لتحديد الملصق وقراءة الجزء المحدد.')}</p>` : ''}
+                </div>
+                <div class="pv-info"><h4>${escapeHtml(L(...lbl))}</h4>${viewerReading(task, key)}</div>
+            </div>
         </div>`;
+            enablePlateCrop(task, key);
         }
     }
 
