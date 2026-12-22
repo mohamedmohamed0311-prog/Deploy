@@ -382,14 +382,14 @@ function cloudApplyToState() {
     state.users = get('ca_users', state.users);
     state.products = get('ca_products', state.products);
     state.services = get('ca_services', state.services);
-    state.orders = get('ca_orders', state.orders);
+    state.allOrders = get('ca_orders', state.allOrders);
     for (const key of ['ca_tasks', 'ca_customer_folders']) {
         const cached = get(key, null);
         if (!cached) continue;
         const clean = withoutClearedArabi(key, cached);
         if (clean !== cached) localStorage.setItem(key, JSON.stringify(clean));
     }
-    state.tasks = get('ca_tasks', state.tasks);
+    state.allTasks = get('ca_tasks', state.allTasks);
     if (typeof loadAreas === 'function') state.areas = loadAreas();
     if (typeof loadAboutVideos === 'function') state.aboutVideos = loadAboutVideos();
     if (typeof loadCustomJobs === 'function') state.customJobs = loadCustomJobs();
@@ -600,7 +600,7 @@ function createDateBasedId(prefix) {
 
 function idAlreadyUsed(id) {
     try {
-        return [state.users, state.orders, state.tasks, state.customerFolders, state.customJobs, state.aboutVideos]
+        return [state.users, state.allOrders, state.allTasks, state.customerFolders, state.customJobs, state.aboutVideos]
             .some(list => Array.isArray(list) && list.some(item => item && item.id === id));
     } catch (e) { return false; }   // state is not ready yet
 }
@@ -778,16 +778,48 @@ function applianceBadge(task) {
 
 function refreshApplianceFilter(id) {
     const select = document.getElementById(id);
-    if (!select || select.dataset.lang === state.currentLang) return;
-    const previous = select.value;
+    const scope = nonAcView() ? 'non-ac' : 'all';
+    if (!select || (select.dataset.lang === state.currentLang && select.dataset.scope === scope)) return;
+    const previous = availableAppliances().includes(select.value) ? select.value : '';
+    select.dataset.scope = scope;
     select.setAttribute('aria-label', L('Appliance type', 'نوع الجهاز'));
     select.innerHTML = `<option value="">${L('All appliances', 'كل الأجهزة')}</option>` +
-        Object.keys(APPLIANCES).map(k => `<option value="${k}">${applianceLabel(k)}</option>`).join('');
+        availableAppliances().map(k => `<option value="${k}">${applianceLabel(k)}</option>`).join('');
     select.value = previous;
+    if (nonAcView() && select.options[0]) select.options[0].textContent = L('All non-AC appliances', 'كل الأجهزة عدا التكييف');
     select.dataset.lang = state.currentLang;
 }
 
+// The staff directory identifies this existing executive by name. Pin the
+// restriction on that profile when it is saved, including before a rename.
+function limitedExecutive(user) {
+    return !!user && (user.jobScope === 'non-ac' ||
+        (user.role === 'executive' && normalizeIntakeText(user.name).replace(/[\s\u200b-\u200f\u202a-\u202e]/g, '') === 'محمدهاشم'));
+}
+
+function nonAcView() {
+    return limitedExecutive(state.currentUser);
+}
+
+// Jobs keep their appliance for their lifetime. Loads/deletions replace the
+// array and local insertions change its length. Keep the original job objects.
+const scopedLists = new WeakMap();
+function dashboardRecords(user, records) {
+    if (!limitedExecutive(user)) return records;
+    let view = scopedLists.get(records);
+    if (!view || view.length !== records.length) {
+        view = { length: records.length, rows: records.filter(isNonAcAppliance) };
+        scopedLists.set(records, view);
+    }
+    return view.rows;
+}
+
+function availableAppliances() {
+    return Object.keys(APPLIANCES).filter(key => key !== 'ac' || !nonAcView());
+}
+
 function matchesTaskAppliance(task) {
+    if (nonAcView() && !isNonAcAppliance(task)) return false;
     const selected = document.getElementById('taskAppliance')?.value;
     return !selected || applianceOf(task) === selected;
 }
@@ -1042,18 +1074,19 @@ function formatTaskAssignees(task) {
 function purgeOrders(shouldRemove) {
     const removed = new Set(state.orders.filter(shouldRemove).map(o => o.id));
     if (!removed.size) return false;
-    state.orders = state.orders.filter(o => !removed.has(o.id));
-    state.tasks = state.tasks.filter(t => !removed.has(t.orderId));
+    state.allOrders = state.allOrders.filter(o => !removed.has(o.id));
+    state.allTasks = state.allTasks.filter(t => !removed.has(t.orderId));
     return true;
 }
 
 // Cleans up leftovers of customers deleted earlier: their orders, and tasks whose order is gone.
 function purgeOrphans() {
+    if (nonAcView()) return false;
     const names = new Set(state.users.map(u => u.username.toLowerCase()));
     let changed = purgeOrders(o => o.username && !names.has(String(o.username).toLowerCase()));
     const ids = new Set(state.orders.map(o => o.id));
     const before = state.tasks.length;
-    state.tasks = state.tasks.filter(t => !t.orderId || ids.has(t.orderId));
+    state.allTasks = state.allTasks.filter(t => !t.orderId || ids.has(t.orderId));
     return changed || state.tasks.length !== before;
 }
 
@@ -1070,8 +1103,8 @@ function isTaskLate(task) {
 function checkLateTasks() {
     if (!state.currentUser || getCurrentViewId() !== 'admin-dashboard') return;
     if (!isTopAdmin(state.currentUser.role) && state.currentUser.role !== 'hr') return;
-    state.tasks = JSON.parse(localStorage.getItem('ca_tasks')) || state.tasks;
-    state.orders = JSON.parse(localStorage.getItem('ca_orders')) || state.orders;
+    state.allTasks = JSON.parse(localStorage.getItem('ca_tasks')) || state.allTasks;
+    state.allOrders = JSON.parse(localStorage.getItem('ca_orders')) || state.allOrders;
     if (getTaskBoardSignature() !== taskBoardSignature) renderAdminDashboard();
 }
 
@@ -1122,6 +1155,7 @@ function getSheetCollectedAmount() {
 // Exclude calendar entries created from customer-submitted insurance orders: the
 // related Approved order is already counted above, so it must never count twice.
 function getManualInsurancePayments() {
+    if (nonAcView()) return [];
     const folders = Array.isArray(state.customerFolders) ? state.customerFolders : [];
     const users = new Map(state.users.map(u => [String(u.username || '').toLowerCase(), u]));
     const entries = [];
@@ -1581,8 +1615,10 @@ let state = {
     users: JSON.parse(localStorage.getItem('ca_users')) || INITIAL_USERS,
     products: JSON.parse(localStorage.getItem('ca_products')) || INITIAL_PRODUCTS,
     services: JSON.parse(localStorage.getItem('ca_services')) || INITIAL_TECH_SERVICES,
-    orders: JSON.parse(localStorage.getItem('ca_orders')) || INITIAL_ORDERS,
-    tasks: JSON.parse(localStorage.getItem('ca_tasks')) || INITIAL_TASKS,
+    get orders() { return dashboardRecords(this.currentUser, this.allOrders); },
+    allOrders: JSON.parse(localStorage.getItem('ca_orders')) || INITIAL_ORDERS,
+    get tasks() { return dashboardRecords(this.currentUser, this.allTasks); },
+    allTasks: JSON.parse(localStorage.getItem('ca_tasks')) || INITIAL_TASKS,
     areas: loadAreas(),
     aboutVideos: loadAboutVideos(),
     customJobs: loadCustomJobs(),
@@ -1659,11 +1695,12 @@ function saveState() {
 }
 
 function saveStateCore() {
+    for (const user of state.users) if (limitedExecutive(user)) user.jobScope = 'non-ac';
     localStorage.setItem('ca_users', JSON.stringify(state.users));
     localStorage.setItem('ca_products', JSON.stringify(state.products));
     localStorage.setItem('ca_services', JSON.stringify(state.services));
-    localStorage.setItem('ca_orders', JSON.stringify(state.orders));
-    localStorage.setItem('ca_tasks', JSON.stringify(state.tasks));
+    localStorage.setItem('ca_orders', JSON.stringify(state.allOrders));
+    localStorage.setItem('ca_tasks', JSON.stringify(state.allTasks));
     localStorage.setItem('ca_areas', JSON.stringify(state.areas));
     localStorage.setItem('ca_about_videos', JSON.stringify(state.aboutVideos || []));
     localStorage.setItem('ca_custom_jobs', JSON.stringify(state.customJobs || []));
@@ -1870,8 +1907,8 @@ function getAllGlobalOrders() {
 }
 function downloadOrdersExcel() {
     if (!canExportExcel()) return;
-    state.orders = JSON.parse(localStorage.getItem('ca_orders')) || state.orders;
-    state.tasks = JSON.parse(localStorage.getItem('ca_tasks')) || state.tasks;
+    state.allOrders = JSON.parse(localStorage.getItem('ca_orders')) || state.allOrders;
+    state.allTasks = JSON.parse(localStorage.getItem('ca_tasks')) || state.allTasks;
     makeSystemOrdersWorkbook(getAllGlobalOrders(), `orders-and-repairs-${getLocalDateString()}.xlsx`);
 }
 // "YYYY-MM-DD" (local) for a date string or ISO timestamp; '' when it is not a date.
@@ -1918,8 +1955,8 @@ function downloadFinishedTasksExcel() {
     if (!canExportExcel()) return;
     const r = readExportRange();
     if (!r) return;
-    state.orders = JSON.parse(localStorage.getItem('ca_orders')) || state.orders;
-    state.tasks = JSON.parse(localStorage.getItem('ca_tasks')) || state.tasks;
+    state.allOrders = JSON.parse(localStorage.getItem('ca_orders')) || state.allOrders;
+    state.allTasks = JSON.parse(localStorage.getItem('ca_tasks')) || state.allTasks;
     const orders = getExportOrders(r.from, r.to);
     if (!orders.length) {
         showToast(L('Nothing found for these dates.', 'لا توجد بيانات في هذه التواريخ.'), 'info');
@@ -1929,7 +1966,7 @@ function downloadFinishedTasksExcel() {
 }
 function downloadArabiExcel() {
     if (!canUseArabi()) return;
-    state.tasks = JSON.parse(localStorage.getItem('ca_tasks')) || state.tasks;
+    state.allTasks = JSON.parse(localStorage.getItem('ca_tasks')) || state.allTasks;
     makeSystemOrdersWorkbook(getArabiTasks().map(makeArabiOrder), `arabi-requests-${getLocalDateString()}.xlsx`);
 }
 function downloadSystemExcelTemplate() {
@@ -4753,7 +4790,7 @@ function submitOrderCheckout(e) {
         status: isRepair ? 'Inspection Requested' : 'Pending Dispatch'
     };
 
-    state.orders.unshift(newOrder);
+    state.allOrders.unshift(newOrder);
     saveState();
 
     // Silent background admin notification — NO pop-up notification toast shown here
@@ -4805,7 +4842,7 @@ function createTaskFromOrder(order) {
         locationCoords: order.locationCoords || null
     };
 
-    state.tasks.unshift(task);
+    state.allTasks.unshift(task);
     saveState();
 }
 
@@ -4892,8 +4929,8 @@ function returnTaskToTechnician(taskId, newAssignee) {
         showToast(L('Only the head admin or Customer Services can return tasks.', 'المسؤول الرئيسي أو خدمة العملاء فقط يمكنهم إعادة المهام.'), 'error');
         return;
     }
-    state.tasks = JSON.parse(localStorage.getItem('ca_tasks')) || state.tasks;
-    state.orders = JSON.parse(localStorage.getItem('ca_orders')) || state.orders;
+    state.allTasks = JSON.parse(localStorage.getItem('ca_tasks')) || state.allTasks;
+    state.allOrders = JSON.parse(localStorage.getItem('ca_orders')) || state.allOrders;
     const task = state.tasks.find(t => t.id === taskId);
     if (!task || task.status !== 'Done') return;
 
@@ -5070,7 +5107,7 @@ function renderReviewsPage() {
 
 // Every rating customers have left, newest first.
 function getAllRatings() {
-    state.orders = JSON.parse(localStorage.getItem('ca_orders')) || state.orders;
+    state.allOrders = JSON.parse(localStorage.getItem('ca_orders')) || state.allOrders;
     return state.orders
         .filter(o => o.customerFeedback && !o.customerFeedback.hidden && typeof o.customerFeedback.rating === 'number')
         .map(o => ({
@@ -5170,7 +5207,7 @@ function removeRating(orderId) {
     }
     if (!confirm(L('Delete this rating? This cannot be undone.', 'حذف هذا التقييم؟ لا يمكن التراجع عن هذا الإجراء.'))) return;
 
-    state.orders = JSON.parse(localStorage.getItem('ca_orders')) || state.orders;
+    state.allOrders = JSON.parse(localStorage.getItem('ca_orders')) || state.allOrders;
     const order = state.orders.find(o => o.id === orderId);
     if (order && order.customerFeedback) {
         // Soft delete: hidden from the public Ratings page, kept on the order
@@ -6325,8 +6362,8 @@ function renderRevenueCalendar() {
 
 function renderAdminDashboard() {
     state.users = JSON.parse(localStorage.getItem('ca_users')) || state.users;
-    state.orders = JSON.parse(localStorage.getItem('ca_orders')) || state.orders;
-    state.tasks = JSON.parse(localStorage.getItem('ca_tasks')) || state.tasks;
+    state.allOrders = JSON.parse(localStorage.getItem('ca_orders')) || state.allOrders;
+    state.allTasks = JSON.parse(localStorage.getItem('ca_tasks')) || state.allTasks;
 
     if (!state.currentUser || !isStaffRole(state.currentUser.role)) return;
     refreshApplianceFilter('taskAppliance');
@@ -6336,7 +6373,7 @@ function renderAdminDashboard() {
     const isRealHead = isTopAdmin(state.currentUser.role);
     const isHR = state.currentUser.role === 'hr';
     const isTechnician = state.currentUser.role === 'technician';
-    if (isHeadAdmin && purgeOrphans()) saveState();
+    if (isHeadAdmin && !nonAcView() && purgeOrphans()) saveState();
     const canManageTasks = isHeadAdmin || isHR;
     const technicianUsers = state.users.filter(user => user.role === 'technician');
     renderDashboardChrome(canManageTasks, isTechnician, isHeadAdmin);
@@ -6346,7 +6383,7 @@ function renderAdminDashboard() {
     const grid = document.getElementById('adminAnalyticsGrid');
     if (isHeadAdmin) {
         grid.classList.remove('hidden');
-        const totalRev = Math.max(0, getAllRevenue() - state.revenueResetBaseline);
+        const totalRev = Math.max(0, getAllRevenue() - (nonAcView() ? 0 : state.revenueResetBaseline));
 
         grid.innerHTML = `
             <div role="link" tabindex="0" aria-label="${L('View approved payments', 'عرض المدفوعات المعتمدة')}"
@@ -6357,14 +6394,14 @@ function renderAdminDashboard() {
                         <span class="dash-icon bg-sky-100 dark:bg-sky-950 text-sky-500"><i class="fa-solid fa-sack-dollar"></i></span>
                         <span class="text-xs font-bold text-slate-400 uppercase tracking-wide">${L('Approved Revenue', 'الإيرادات المعتمدة')}</span>
                     </div>
-                    <button type="button" onclick="event.stopPropagation();confirmResetTotalRevenue()" class="text-[10px] font-extrabold uppercase tracking-wider px-2.5 py-1 rounded-lg bg-amber-100 text-amber-700 hover:bg-amber-200 transition">Reset</button>
+                    <button type="button" ${nonAcView() ? 'hidden' : ''} onclick="event.stopPropagation();confirmResetTotalRevenue()" class="text-[10px] font-extrabold uppercase tracking-wider px-2.5 py-1 rounded-lg bg-amber-100 text-amber-700 hover:bg-amber-200 transition">Reset</button>
                 </div>
                 <h3 class="text-3xl font-extrabold text-sky-600 dark:text-sky-400">${totalRev.toLocaleString()} <span class="text-sm font-bold text-slate-400">EGP</span></h3>
                 <div class="flex flex-wrap gap-2 pt-1">
                     <span class="text-[10px] font-bold px-2.5 py-1 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400">${L('Arabi customers', 'عملاء عربي')}: ${getArabiCollectedAmount().toLocaleString()} EGP</span>
                     <span class="text-[10px] font-bold px-2.5 py-1 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400">${L('Imported customers', 'العملاء المستوردين')}: ${getSheetCollectedAmount().toLocaleString()} EGP</span>
                 </div>
-                ${state.revenueResetBaseline ? `<p class="text-[10px] text-slate-400">${L('Revenue counted since the last reset.', 'الإيرادات محسوبة منذ آخر إعادة ضبط.')}</p>` : ''}
+                ${!nonAcView() && state.revenueResetBaseline ? `<p class="text-[10px] text-slate-400">${L('Revenue counted since the last reset.', 'الإيرادات محسوبة منذ آخر إعادة ضبط.')}</p>` : ''}
                 <p class="text-[10px] font-bold text-slate-400"><i class="fa-solid fa-arrow-up-right-from-square me-1"></i>${L('Approved payments only · Open Payments', 'المدفوعات المعتمدة فقط · فتح المدفوعات')}</p>
             </div>
             <div role="link" tabindex="0" aria-label="${L('Open customer files', 'فتح ملفات العملاء')}"
@@ -6457,7 +6494,8 @@ function renderAdminDashboard() {
         const selectedUser = filterSelect ? filterSelect.value : 'all';
 
         if (filterSelect) {
-            const userList = state.users.filter(u => !isStaffRole(u.role)).map(u => u.username);
+            const visibleCustomers = nonAcView() ? new Set(customerOrders.map(o => o.username)) : null;
+            const userList = state.users.filter(u => !isStaffRole(u.role) && (!visibleCustomers || visibleCustomers.has(u.username))).map(u => u.username);
 
             let optionsHtml = `<option value="all" ${selectedUser === 'all' ? 'selected' : ''}>${L('All Customers','كل العملاء')}</option>`;
             userList.forEach(uname => {
@@ -6527,7 +6565,7 @@ function renderAdminDashboard() {
     }
 
     // Admin-only: the reset-data card
-    renderDataResetSection(isHeadAdmin);
+    renderDataResetSection(isHeadAdmin && !nonAcView());
 
     // Team Accounts + Labor Dashboard now live on the Who Are We page (kept up to date from here too)
     renderManagePanel();
@@ -6861,8 +6899,8 @@ function buildKnownImportRows() {
     const ids = new Set();
     const content = new Set();
     const addId = v => { const n = normalizeIntakeText(v || ''); if (n) ids.add(n); };
-    state.orders.forEach(o => { addId(o.id); addId(o.arabiOrderId); });
-    state.tasks.forEach(t => {
+    state.allOrders.forEach(o => { addId(o.id); addId(o.arabiOrderId); });
+    state.allTasks.forEach(t => {
         addId(t.id); addId(t.orderId); addId(t.arabiOrderId); addId(t.importedOrderId);
         if ((t.source === 'arabi' || t.source === 'sheet') && !t.parentTaskId) {
             content.add(importContentKey(t.customerName, t.arabiAddress !== undefined ? t.arabiAddress : t.address, t.fix, t));
@@ -6942,7 +6980,7 @@ function handleCustomerSheet(input) {
 function importCustomerRows(rows, fileName) {
     // Work on the latest data: another device may have imported a moment ago
     state.customerFolders = loadCustomerFolders();
-    state.tasks = JSON.parse(localStorage.getItem('ca_tasks')) || state.tasks;
+    state.allTasks = JSON.parse(localStorage.getItem('ca_tasks')) || state.allTasks;
 
     const knownRows = new Set();
     state.customerFolders.forEach(f => (f.history || []).forEach(h => { if (h.rowKey) knownRows.add(h.rowKey); }));
@@ -6950,7 +6988,7 @@ function importCustomerRows(rows, fileName) {
     ledger.forEach(i => { if (i.id.startsWith('intake:')) knownRows.add(i.id.slice(7)); });
     const newLedger = [];
     const known = buildKnownImportRows();
-    const usedIds = new Set(state.tasks.map(t => t.id));
+    const usedIds = new Set(state.allTasks.map(t => t.id));
     const knownOrderIds = new Set(state.orders.map(o => normalizeIntakeText(o.id)));
     state.tasks.filter(t => t.source === 'arabi' && t.arabiOrderId).forEach(t => knownOrderIds.add(normalizeIntakeText(t.arabiOrderId)));
     const now = new Date();
@@ -6958,9 +6996,10 @@ function importCustomerRows(rows, fileName) {
     const newTasks = [];
 
     rows.forEach(r => {
+        if (nonAcView() && !isNonAcAppliance(r)) return;
         if (!r.issue || !(r.name || r.phone)) { result.invalid++; return; }
         const rowKey = intakeRowKey(r);
-        const asRow = { orderId: r.orderId, name: r.name, address: r.address, fix: r.issue };
+        const asRow = { orderId: r.orderId, name: r.name, address: r.address, fix: r.issue, appliance: applianceOf(r) };
         if (knownRows.has(rowKey) || known.isKnown(asRow) || (r.orderId && knownOrderIds.has(normalizeIntakeText(r.orderId)))) { result.repeated++; return; } // already imported before
         knownRows.add(rowKey);
         known.add(asRow);
@@ -7021,7 +7060,7 @@ function importCustomerRows(rows, fileName) {
     });
 
     if (result.added) {
-        state.tasks = newTasks.concat(state.tasks);
+        state.allTasks = newTasks.concat(state.allTasks);
         saveState();
         saveImportLedger(ledger.concat(newLedger));
     }
@@ -7059,10 +7098,11 @@ function openCustomerFolder(id) {
 }
 
 function deleteCustomerFolder(id) {
+    if (nonAcView()) return;
     if (!state.currentUser || !isTopAdmin(state.currentUser.role)) return;
     if (!confirm(L('Delete this customer folder, its history and its tasks?', 'حذف ملف العميل وسجله ومهامه؟'))) return;
     state.customerFolders = loadCustomerFolders().filter(f => f.id !== id);
-    state.tasks = (JSON.parse(localStorage.getItem('ca_tasks')) || state.tasks).filter(t => t.folderId !== id);
+    state.allTasks = (JSON.parse(localStorage.getItem('ca_tasks')) || state.allTasks).filter(t => t.folderId !== id);
     expandedCustomerFolders.delete(id);
     saveState();
     renderCustomerFolders();
@@ -7083,6 +7123,7 @@ function buildFolderEvents(folder, tasks, profile) {
         return u ? (u.name || u.username) : '@' + username;
     };
     (folder.history || []).forEach(h => {
+        if (nonAcView() && !tasks.some(t => t.id === h.taskId)) return;
         events.push({
             icon: 'fa-circle-exclamation', tone: 'bg-amber-100 text-amber-600 dark:bg-amber-950 dark:text-amber-400',
             label: `${L('Issue', 'العطل')}: ${cleanArabicText(h.issue)}`,
@@ -7208,6 +7249,7 @@ function insuranceChipHtml(folder) {
 // ---- Actions ----
 // Always works on the latest saved folders (another device may have just changed them).
 function insMutate(folderId, fn) {
+    if (nonAcView()) return;
     if (!canImportCustomers()) return false;
     state.customerFolders = loadCustomerFolders();
     const f = state.customerFolders.find(x => x.id === folderId);
@@ -7317,6 +7359,7 @@ function insShortDate(v) {
     return m ? new Date(+m[1], +m[2] - 1, +m[3]).toLocaleDateString(insLocale(), { day: 'numeric', month: 'short' }) : '';
 }
 function insFolders() {
+    if (nonAcView()) return [];
     state.customerFolders = loadCustomerFolders();
     return state.customerFolders.filter(folderVisibleToViewer);
 }
@@ -7373,7 +7416,7 @@ function renderInsurancePage() {
             </div>
         </div>`;
     }
-    state.tasks = JSON.parse(localStorage.getItem('ca_tasks')) || state.tasks;
+    state.allTasks = JSON.parse(localStorage.getItem('ca_tasks')) || state.allTasks;
     state.users = JSON.parse(localStorage.getItem('ca_users')) || state.users;
     syncCustomerLogSources();
     insRenderAll();
@@ -7856,7 +7899,7 @@ function approveInsurance(orderId) {
         showToast(L('Only the admin or Customer Services can accept insurance payments.', 'يسمح للمسؤول أو خدمة العملاء فقط بقبول مدفوعات التأمين.'), 'error');
         return;
     }
-    state.orders = JSON.parse(localStorage.getItem('ca_orders')) || state.orders;
+    state.allOrders = JSON.parse(localStorage.getItem('ca_orders')) || state.allOrders;
     const o = state.orders.find(x => x.id === orderId && x.type === 'Insurance');
     if (!o || o.status !== 'Pending') { renderAdminDashboard(); return; }
     if (state.currentUser.role === 'hr' && !window.confirm(L(
@@ -7889,7 +7932,7 @@ function rejectInsurance(orderId) {
         showToast(L('Only the admin or Customer Services can reject insurance payments.', 'يسمح للمسؤول أو خدمة العملاء فقط برفض مدفوعات التأمين.'), 'error');
         return;
     }
-    state.orders = JSON.parse(localStorage.getItem('ca_orders')) || state.orders;
+    state.allOrders = JSON.parse(localStorage.getItem('ca_orders')) || state.allOrders;
     const o = state.orders.find(x => x.id === orderId && x.type === 'Insurance');
     if (!o || o.status !== 'Pending') { renderAdminDashboard(); return; }
     if (!window.confirm(L(`Reject this insurance payment from @${o.username}?`, `رفض دفعة التأمين من @${o.username}؟`))) return;
@@ -7925,14 +7968,15 @@ function renderDataResetSection(isAdmin) {
 }
 
 function openDataResetModal() {
+    if (nonAcView()) return;
     if (!state.currentUser || !isTopAdmin(state.currentUser.role)) {
         showToast(L('Only the admin can reset dashboard data.', 'المسؤول فقط يمكنه إعادة ضبط بيانات لوحة التحكم.'), 'error');
         return;
     }
     const modal = document.getElementById('dataResetModal');
     if (!modal) return;
-    state.orders = JSON.parse(localStorage.getItem('ca_orders')) || state.orders;
-    state.tasks = JSON.parse(localStorage.getItem('ca_tasks')) || state.tasks;
+    state.allOrders = JSON.parse(localStorage.getItem('ca_orders')) || state.allOrders;
+    state.allTasks = JSON.parse(localStorage.getItem('ca_tasks')) || state.allTasks;
     const opt = (id, title, sub) => `
         <label class="flex items-start gap-3 p-3 rounded-xl border border-slate-200 dark:border-slate-700 cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-800/50">
             <input type="checkbox" id="${id}" class="mt-1 accent-red-600">
@@ -7968,6 +8012,7 @@ function closeDataResetModal() {
 }
 
 function executeDataReset() {
+    if (nonAcView()) return;
     if (!state.currentUser || !isTopAdmin(state.currentUser.role)) {
         showToast(L('Only the admin can reset dashboard data.', 'المسؤول فقط يمكنه إعادة ضبط بيانات لوحة التحكم.'), 'error');
         return;
@@ -7985,13 +8030,13 @@ function executeDataReset() {
         if (input) input.focus();
         return;
     }
-    state.orders = JSON.parse(localStorage.getItem('ca_orders')) || state.orders;
-    state.tasks = JSON.parse(localStorage.getItem('ca_tasks')) || state.tasks;
+    state.allOrders = JSON.parse(localStorage.getItem('ca_orders')) || state.allOrders;
+    state.allTasks = JSON.parse(localStorage.getItem('ca_tasks')) || state.allTasks;
     if (doOrders) {
-        state.orders = [];
-        state.tasks = state.tasks.filter(t => !t.orderId);
+        state.allOrders = [];
+        state.allTasks = state.allTasks.filter(t => !t.orderId);
     }
-    if (doTasks) state.tasks = [];
+    if (doTasks) state.allTasks = [];
     // Never keep a baseline bigger than the money that is left, or new revenue would stay hidden.
     state.revenueResetBaseline = Math.min(Number(state.revenueResetBaseline) || 0, getAllRevenue());
     if (doRevenue) state.revenueResetBaseline = getAllRevenue();
@@ -8228,8 +8273,8 @@ function renderPaymentsPage() {
     const body = document.getElementById('paymentsPageBody');
     if (!body) return;
     if (!canAcceptPayments()) { body.innerHTML = ''; return; }
-    state.orders = JSON.parse(localStorage.getItem('ca_orders')) || state.orders;
-    state.tasks = JSON.parse(localStorage.getItem('ca_tasks')) || state.tasks;
+    state.allOrders = JSON.parse(localStorage.getItem('ca_orders')) || state.allOrders;
+    state.allTasks = JSON.parse(localStorage.getItem('ca_tasks')) || state.allTasks;
     state.users = JSON.parse(localStorage.getItem('ca_users')) || state.users;
     const today = getLocalDateString();
     const all = getPaymentItems();
@@ -8393,8 +8438,8 @@ function decidePayment(kind, id, decision) {
         return;
     }
     if (kind === 'insurance') { decision === 'approved' ? approveInsurance(id) : rejectInsurance(id); return; }
-    state.orders = JSON.parse(localStorage.getItem('ca_orders')) || state.orders;
-    state.tasks = JSON.parse(localStorage.getItem('ca_tasks')) || state.tasks;
+    state.allOrders = JSON.parse(localStorage.getItem('ca_orders')) || state.allOrders;
+    state.allTasks = JSON.parse(localStorage.getItem('ca_tasks')) || state.allTasks;
     const item = kind === 'fix' ? state.tasks.find(t => t.id === id) : state.orders.find(o => o.id === id);
     if (!item || item.paymentStatus !== 'pending') { renderPaymentsPage(); return; }
     if (decision === 'approved' && state.currentUser.role === 'hr' && !window.confirm(L(
@@ -8419,7 +8464,7 @@ function buildIntakeFolderHtml(folder) {
     const profile = findProfileForFolder(folder);
     const origins = folderOrigins(folder);
     const chip = (text, cls) => `<span class="text-[10px] font-bold px-2 py-0.5 rounded-full ${cls}">${text}</span>`;
-    const isAdmin = state.currentUser && isTopAdmin(state.currentUser.role);
+    const isAdmin = state.currentUser && isTopAdmin(state.currentUser.role) && !nonAcView();
     return `
     <tr id="folder-${folder.id}" class="hover:bg-slate-50 dark:hover:bg-slate-800/40">
         <td class="px-3 py-2"><span dir="auto" class="font-bold text-slate-800 dark:text-slate-100">${escapeHtml(folder.name || folder.phone || '—')}</span>${profile ? `<span class="block text-[10px] font-bold text-emerald-500">@${escapeHtml(profile.username)}</span>` : ''}</td>
@@ -8443,7 +8488,7 @@ function renderCustomerFolders() {
     if (!allowed) return;
 
     state.customerFolders = loadCustomerFolders();
-    state.tasks = JSON.parse(localStorage.getItem('ca_tasks')) || state.tasks;
+    state.allTasks = JSON.parse(localStorage.getItem('ca_tasks')) || state.allTasks;
     state.users = JSON.parse(localStorage.getItem('ca_users')) || state.users;
     syncCustomerLogSources();
 
@@ -8488,15 +8533,24 @@ function renderCustomerFolders() {
     const termNoZero = termDigits.replace(/^0+/, ''); // 010658... also finds +2010658... and 10658...
 
     const lastActivity = f => Math.max(new Date(f.createdAt || 0).getTime(), ...(f.history || []).map(h => new Date(h.at || 0).getTime()));
+    // Filter a copy so a mixed customer keeps their AC history in storage.
+    let displayedFolders = state.customerFolders;
+    if (nonAcView()) {
+        const taskIds = new Set(state.tasks.map(t => t.id));
+        const folderIds = new Set(state.tasks.map(t => t.folderId).filter(Boolean));
+        const accounts = new Set(state.orders.map(o => o.username).filter(Boolean));
+        displayedFolders = displayedFolders.filter(f => folderIds.has(f.id) || accounts.has(findProfileForFolder(f)?.username))
+            .map(f => ({ ...f, insurance: null, history: (f.history || []).filter(h => taskIds.has(h.taskId)) }));
+    }
     const tabsBox = document.getElementById('folderSourceTabs');
     if (tabsBox) {
-        const countOf = k => state.customerFolders.filter(f => folderVisibleToViewer(f) && (k === 'all' || folderOrigins(f)[k])).length;
+        const countOf = k => displayedFolders.filter(f => folderVisibleToViewer(f) && (k === 'all' || folderOrigins(f)[k])).length;
         tabsBox.innerHTML = [['all', L('All', 'الكل')], ['ours', L('Our customers', 'عملاؤنا')], ...(canUseArabi() ? [['arabi', L('Arabi', 'عربي')]] : [])]
             .map(([k, label]) => `<button type="button" onclick="setFolderSource('${k}')" class="cs-tab ${folderSourceFilter === k ? 'active' : ''}">${label}<span class="cs-tab-count">${countOf(k)}</span></button>`).join('');
     }
 
     if (folderSourceFilter === 'arabi' && !canUseArabi()) folderSourceFilter = 'all';
-    const folders = state.customerFolders
+    const folders = displayedFolders
         .filter(folderVisibleToViewer)
         .filter(f => folderSourceFilter === 'all' || folderOrigins(f)[folderSourceFilter])
         .filter(f => {
@@ -8613,7 +8667,7 @@ function dedupeArabiTasks() {
         if (keepNew) { drop.add(first.id); seen.set(k, t); } else drop.add(t.id);
     });
     if (!drop.size) return false;
-    state.tasks = state.tasks.filter(t => !drop.has(t.id));
+    state.allTasks = state.allTasks.filter(t => !drop.has(t.id));
     saveState();
     return true;
 }
@@ -8632,8 +8686,8 @@ async function handleArabiFile(input) {
         showToast(L('That file is not a valid Excel/CSV sheet.', 'هذا الملف ليس ملف إكسل أو CSV صالحاً.'), 'error');
         return;
     }
-    state.tasks = JSON.parse(localStorage.getItem('ca_tasks')) || state.tasks;
-    state.orders = JSON.parse(localStorage.getItem('ca_orders')) || state.orders;
+    state.allTasks = JSON.parse(localStorage.getItem('ca_tasks')) || state.allTasks;
+    state.allOrders = JSON.parse(localStorage.getItem('ca_orders')) || state.allOrders;
     const existing = new Set(state.tasks.filter(t => t.source === 'arabi' && !t.parentTaskId).map(arabiTaskKey));
     const existingOrders = new Set(state.orders.map(o => normalizeIntakeText(o.id || '')));
     // Re-uploaded exports of legacy Arabi jobs contain their generated task ID.
@@ -8643,13 +8697,14 @@ async function handleArabiFile(input) {
     const imported = new Set(ledger.map(item => item.id));
     const newLedger = [];
     const known = buildKnownImportRows();
-    const usedIds = new Set([...state.tasks.map(t => t.id), ...removedArabiIds()]);
+    const usedIds = new Set([...state.allTasks.map(t => t.id), ...removedArabiIds()]);
     const batch = Date.now();
     const now = new Date();
     let added = 0, duplicates = 0, invalid = 0;
     const created = [];
 
     parsed.forEach((r, i) => {
+        if (nonAcView() && !isNonAcAppliance(r)) return;
         if (!r.fix || !(r.name || r.address)) { invalid++; return; }
         const key = arabiKey(r);
         // The combined Excel export also includes regular customer orders. Never
@@ -8689,7 +8744,7 @@ async function handleArabiFile(input) {
     });
 
     if (added) {
-        state.tasks = created.concat(state.tasks);
+        state.allTasks = created.concat(state.allTasks);
         saveState();
         saveImportLedger(ledger.concat(newLedger));
         syncCustomerLogSources();
@@ -8753,8 +8808,8 @@ function withoutClearedArabi(key, rows) {
 
 function removeArabiJobs(rootId) {
     if (!canUseArabi()) return;
-    const tasks = JSON.parse(localStorage.getItem('ca_tasks')) || state.tasks;
-    const selected = tasks.filter(t => t.source === 'arabi' && (!rootId || t.id === rootId));
+    const tasks = JSON.parse(localStorage.getItem('ca_tasks')) || state.allTasks;
+    const selected = tasks.filter(t => (!nonAcView() || isNonAcAppliance(t)) && t.source === 'arabi' && (!rootId || t.id === rootId));
     if (!selected.length) return;
     const ids = new Set(selected.map(t => t.id));
     includeArabiHandoffs(tasks, ids);
@@ -8763,9 +8818,9 @@ function removeArabiJobs(rootId) {
     ids.forEach(id => remember('removed-arabi:' + id));
     selected.filter(t => !t.parentTaskId).forEach(t => remember('arabi:' + arabiTaskKey(t)));
     saveImportLedger([...ledger.values()]);
-    state.tasks = withoutClearedArabi('ca_tasks', tasks);
+    state.allTasks = withoutClearedArabi('ca_tasks', tasks);
     state.customerFolders = withoutClearedArabi('ca_customer_folders', loadCustomerFolders());
-    localStorage.setItem('ca_tasks', JSON.stringify(state.tasks));
+    localStorage.setItem('ca_tasks', JSON.stringify(state.allTasks));
     localStorage.setItem('ca_customer_folders', JSON.stringify(state.customerFolders));
     arabiLastResult = null;
     if (!rootId) { arabiQuery = ''; arabiFilter = 'all'; arabiStatus = 'all'; arabiPage = 0; }
@@ -8791,8 +8846,9 @@ let arabiFilter = 'all';
 function renderArabiPage() {
     const box = document.getElementById('arabiPageBody');
     if (!box) return;
-    state.tasks = JSON.parse(localStorage.getItem('ca_tasks')) || state.tasks;
+    state.allTasks = JSON.parse(localStorage.getItem('ca_tasks')) || state.allTasks;
     dedupeArabiTasks();
+    if (!availableAppliances().includes(arabiFilter)) arabiFilter = 'all';
     const rows = getArabiTasks();
     const res = arabiLastResult;
 
@@ -8834,7 +8890,7 @@ function renderArabiPage() {
                 <select aria-label="${L('Appliance','الجهاز')}" id="arabiAppliance" onchange="arabiFilter=this.value;arabiPage=0;renderArabiCards()"
                     class="rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3 py-3 text-xs font-bold">
                     <option value="all">${L('All appliances','كل الأجهزة')}</option>
-                    ${Object.keys(APPLIANCES).map(k => `<option value="${k}" ${arabiFilter === k ? 'selected' : ''}>${applianceLabel(k)}</option>`).join('')}
+                    ${availableAppliances().map(k => `<option value="${k}" ${arabiFilter === k ? 'selected' : ''}>${applianceLabel(k)}</option>`).join('')}
                 </select>
             </div>
             <div id="sheetTabs" class="sheet-tabs"></div><div id="arabiCards"></div>
@@ -9735,6 +9791,10 @@ function mergePhotoReadings(local, remote) {
     if (!local || !remote) return local || remote;
     if ((local.captured || 0) !== (remote.captured || 0)) return (local.captured || 0) > (remote.captured || 0) ? local : remote;
     const result = { ...local };
+    if ((remote.barcodeAt || 0) > (local.barcodeAt || 0)) {
+        result.barcode = remote.barcode;
+        result.barcodeAt = remote.barcodeAt;
+    }
     for (const {key, manual, time} of plateFields) {
         if (remote[key] === undefined) continue;
         if (local[key] === undefined || (remote[manual] && !local[manual]) ||
@@ -9753,11 +9813,19 @@ let ocrQueue = Promise.resolve();
 let ocrWorker, ocrIdleTimer;
 
 function plateFromText(raw, slot) {
-    const lines = toAsciiDigits(raw).toUpperCase().split(/[\r\n]+/).map(s => s.trim()).filter(Boolean);
-    const label = /\b(MODEL(?:\s*CODE)?|MOD\.?|M\s*[/.-]\s*N|SERIAL|S\s*[/.-]\s*N|SN|SNO)(?:\s*(?:NUMBER|NO\.?|NUM|#))?(?=[\s.:#=-]|$)/g;
+    const lines = toAsciiDigits(raw).replace(/[\u200e\u200f\u202a-\u202e\u064b-\u065f\u0640]/g, '').toUpperCase().split(/[\r\n]+/).map(s => s.trim()).filter(Boolean);
+    const label = /((?:ال)?(?:موديل|طراز|نموذج)|(?:ال)?رقم\s*(?:ال)?(?:تسلسلي|مسلسل)|(?:ال)?سيريال|\bMODEL(?:\s*CODE)?|\bMOD\.?|\bM\s*[/.-]\s*N|\bSERIAL|\bS\s*[/.-]\s*N|\bSN|\bSNO)(?:\s*(?:NUMBER|NO\.?|NUM|#))?(?=[\s.:#=-]|$)/g;
     const found = { model: new Set(), value: new Set() };
+    function groupedSerial(text) {
+        const parts = text.trim().split(/\s+/);
+        if (parts.length < 2 || parts.length > 5 || !parts.every(p => /^[A-Z0-9-]{2,18}$/.test(p) && /\d/.test(p))) return '';
+        if (parts.some(p => /^\d+(V|W|HZ|KG|KW|BTU)$/.test(p))) return '';
+        return parts.join('').length >= 9 && parts.join('').length <= 48 ? parts.join(' ') : '';
+    }
     function add(field, text) {
         const clean = text.trim().replace(/^[\s.:#=-]+/, '');
+        const grouped = field === 'value' && groupedSerial(clean);
+        if (grouped) { found.value.add(grouped); return; }
         const code = clean.match(/^[A-Z0-9][A-Z0-9./_()+-]{2,46}[A-Z0-9)](?=$|[\s,;|])/i)?.[0];
         if (!code || !/\d/.test(code) || /^(?:MODEL|VOLTAGE|POWER|DATE|RATED|PART|TYPE)|^\d{4}[-/]\d{1,2}[-/]\d{1,2}$|^\d+(?:V|HZ|KW|W|KG|BTU)$/.test(code)) return;
         if (/^\s+\d/.test(clean.slice(code.length))) return;
@@ -9770,12 +9838,23 @@ function plateFromText(raw, slot) {
             labeled = true;
             const part = line.slice(m.index + m[0].length, markers[j+1]?.index).replace(/^[\s.:#=-]+/, '');
             const next = lines[i+1] || '';
-            const candidate = part || (j === markers.length-1 && !next.match(label) ? next : '');
-            add(m[1][0] === 'M' ? 'model' : 'value', candidate);
+            const field = /^(M|(?:ال)?(?:موديل|طراز|نموذج))/.test(m[1]) ? 'model' : 'value';
+            const before = line.slice(0, m.index).replace(/[\s.:#=-]+$/, '');
+            const rtlValue = j === 0 && /[ء-ي]/.test(m[1]) && /^[A-Z0-9./_-]+(?: +[A-Z0-9-]+)*$/.test(before) ? before : '';
+            add(field, part || rtlValue || (j === markers.length-1 && !next.match(label) ? next : ''));
         });
     });
+    // Common appliance plates have the model and the barcode caption on separate stickers.
+    if (!found.value.size) for (const line of lines) {
+        const grouped = groupedSerial(line);
+        if (grouped && /[A-Z]/.test(grouped) && /\b\d{5,}\b/.test(grouped)) found.value.add(grouped);
+    }
+    if (!found.model.size) for (const line of lines) {
+        for (const match of line.matchAll(/\b(?:AU|AY|AH|AE|CU|CS|RAS|AS|AR)-[A-Z0-9-]{4,20}\b/g))
+            if (/\d/.test(match[0])) add('model', match[0]);
+    }
     // Only infer the kind for a single cropped code in a dedicated capture slot.
-    if (!labeled && plateSlots.has(slot) && lines.length === 1 && /^[A-Z0-9._/-]{7,48}$/.test(lines[0]))
+    if (!labeled && !found.model.size && !found.value.size && plateSlots.has(slot) && lines.length === 1 && /^[A-Z0-9._/-]{7,48}$/.test(lines[0]))
         add(/model$/i.test(slot) ? 'model' : 'value', lines[0]);
     const result = {};
     for (const [key, codes] of Object.entries(found)) if (codes.size === 1) result[key] = [...codes][0];
@@ -9804,7 +9883,110 @@ async function loadPlateImage(src) {
     return img;
 }
 
+// Locate a band of parallel dark bars. Inspect the pixels below it separately
+// so the rest of the appliance plate cannot mask a small printed serial.
+function findBarcodeBand(pixels, width, height) {
+    const rows = [];
+    const gap = Math.max(9, Math.round(width / 70));
+    for (let y = 0; y < height; y += 2) {
+        let left = 0, last = -gap, count = 0, direction = 0, best = null;
+        for (let x = 1; x < width; x++) {
+            const pos = (y * width + x) * 4;
+            const diff = pixels[pos + 1] - pixels[pos - 3];
+            if (Math.abs(diff) < 24) continue;
+            if (x - last > gap) { left = x; count = 0; direction = 0; }
+            last = x;
+            if (Math.sign(diff) === direction) continue;
+            direction = Math.sign(diff);
+            count++;
+            if (count >= 22 && x - left >= 48 && (!best || count > best.count))
+                best = { left, right: x, count, y };
+        }
+        if (best) rows.push(best);
+    }
+    let current, best;
+    for (const row of rows) {
+        if (!current || row.y - current.bottom > 4 || Math.abs(row.left - current.left) > 20 ||
+            Math.abs(row.right - current.right) > 20) {
+            current = { ...row, bottom: row.y, score: 0 };
+        }
+        current.bottom = row.y;
+        current.score += row.count;
+        if (current.bottom - current.y >= 8 && (!best || current.score > best.score)) best = current;
+    }
+    if (!best) return null;
+    const margin = Math.ceil((best.right - best.left) * .12);
+    const x = Math.max(0, best.left - margin);
+    const w = Math.min(width, best.right + margin) - x;
+    const h = best.bottom - best.y;
+    if (w < h * 1.4) return null;
+    return { x, w, y: Math.max(0, best.y - 3), h: Math.min(h + 6, height - best.y),
+        below: best.bottom + 2, textHeight: Math.min(height - best.bottom - 2, Math.round(w * .16)) };
+}
+
+function plateRegions(img) {
+    const canvas = document.createElement('canvas');
+    const w = canvas.width = img.naturalWidth;
+    const h = canvas.height = img.naturalHeight;
+    const ctx = canvas.getContext('2d');
+    ctx.drawImage(img, 0, 0);
+    const band = findBarcodeBand(ctx.getImageData(0, 0, w, h).data, w, h);
+    if (!band) return {};
+    const bars = plateCanvas(img, band);
+    const caption = band.textHeight >= 10 ? plateCanvas(img, { ...band, y: band.below, h: band.textHeight }) : null;
+    return { bars, caption };
+}
+
+let barcodeLibrary;
+async function barcodeFromPhoto(img, bars) {
+    const valid = code => /^[A-Z0-9._ /-]{5,64}$/i.test(code) && /\d/.test(code);
+    if (window.BarcodeDetector) {
+        try {
+            const detections = await new BarcodeDetector({ formats: ['code_128','code_39','code_93','itf'] }).detect(img);
+            const codes = [...new Set(detections.map(d => d.rawValue).filter(valid))];
+            if (codes.length) return codes.length === 1 ? codes[0] : '';
+        } catch { /* Mobile browsers vary in supported formats. */ }
+    }
+    if (!window.ZXingBrowser) {
+        barcodeLibrary ||= new Promise((resolve, reject) => {
+            const tag = document.createElement('script');
+            tag.src = 'https://unpkg.com/@zxing/browser@0.1.5';
+            tag.onload = resolve;
+            tag.onerror = reject;
+            document.head.appendChild(tag);
+        }).catch(err => { barcodeLibrary = null; throw err; });
+        await barcodeLibrary;
+    }
+    const reader = new window.ZXingBrowser.BrowserMultiFormatOneDReader();
+    const codes = new Set();
+    // Scan overlapping horizontal strips as well as the center of the full image.
+    for (const top of (bars ? ['band', null] : [null, 0, .25, .5])) {
+        try {
+            const input = top === 'band' ? await loadPlateImage(bars) : top === null ? img : await loadPlateImage(plateCanvas(img, {
+                x: 0, y: top * img.naturalHeight, w: img.naturalWidth, h: img.naturalHeight / 2
+            }));
+            const code = (await reader.decodeFromImageElement(input)).getText().trim();
+            if (valid(code)) codes.add(code);
+        } catch { /* No readable barcode in this region. */ }
+    }
+    return codes.size === 1 ? [...codes][0] : '';
+}
+
 async function recognizePlate(image, slot, enhance = false) {
+    let img, regions = {};
+    try {
+        img = await Promise.race([loadPlateImage(image), new Promise((_, reject) => setTimeout(reject, 8000))]);
+        regions = plateRegions(img);
+    } catch { /* Keep the full-image OCR path available. */ }
+    const barcode = Promise.race([img ? barcodeFromPhoto(img, regions.bars).catch(() => '') : Promise.resolve(''),
+        new Promise(resolve => setTimeout(() => resolve(''), 12000))]);
+    const [code, fields] = await Promise.all([barcode, recognizePlateText(image, slot, enhance, regions.caption)]);
+    if (!code) return fields;
+    // A barcode can be a stock number. Require review before treating it as the serial.
+    return { ...fields, barcode: code };
+}
+
+async function recognizePlateText(image, slot, enhance, caption) {
     clearTimeout(ocrIdleTimer);
     let deadline;
     const work = async () => {
@@ -9817,7 +9999,10 @@ async function recognizePlate(image, slot, enhance = false) {
         });
         if (expired) return '';
         if (!ocrWorker) {
-            const worker = await window.Tesseract.createWorker('eng', 1, { errorHandler: () => {} });
+            const options = { errorHandler: () => {} };
+            let worker;
+            try { worker = await window.Tesseract.createWorker(['eng', 'ara'], 1, options); }
+            catch { worker = await window.Tesseract.createWorker('eng', 1, options); }
             if (expired) { worker.terminate(); return ''; }
             ocrWorker = worker;
             await worker.setParameters({ tessedit_pageseg_mode: '11' });
@@ -9829,7 +10014,21 @@ async function recognizePlate(image, slot, enhance = false) {
         }
         if (expired) return null;
         const result = await ocrWorker.recognize(input);
-        return plateFromText(result.data.text, slot);
+        const fields = plateFromText(result.data.text, slot);
+        if (caption && !fields.value && !expired) {
+            const worker = ocrWorker;
+            try {
+                await worker.setParameters({ tessedit_pageseg_mode: '7', tessedit_char_whitelist: 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789- ' });
+                const row = await worker.recognize(caption);
+                const text = row.data.text.trim();
+                const code = plateFromText(text, 'serial').value;
+                if (code && row.data.confidence >= 55) fields.value = code;
+            } catch { /* Preserve any model already read on the main plate. */ }
+            finally {
+                if (!expired) await worker.setParameters({ tessedit_pageseg_mode: '11', tessedit_char_whitelist: '' });
+            }
+        }
+        return fields;
     };
     let expired = false;
     function release() {
@@ -9865,6 +10064,15 @@ function plateSource(task, slot) {
 const plateFailures = new Set();
 const viewerScans = new Map();
 
+function barcodeHint(task, slot, editable) {
+    const info = task.repairSerials?.[slot];
+    if (!info?.barcode || info.barcode === info.value) return '';
+    return `<span class="block text-xs break-all">${L('Barcode · verify before use', 'باركود · تأكد قبل الاستخدام')}
+        <bdi class="block font-mono select-all" dir="ltr">${escapeHtml(info.barcode)}</bdi>
+        ${editable ? `<button type="button" class="underline" onclick="editPlateField('${task.id}','${slot}','value',true)">${L('Use as serial','استخدام كرقم تسلسلي')}</button>` : ''}
+    </span>`;
+}
+
 function viewerReading(task, slot) {
     const key = repairPhotoDbKey(task.id, slot);
     const reading = task.repairSerials?.[slot] || {};
@@ -9874,7 +10082,7 @@ function viewerReading(task, slot) {
     const fields = plateFields.map(field => {
         const value = reading[field.key];
         const status = value ? (reading[field.manual] ? L('Confirmed','مؤكد') : L('Check reading','راجع القراءة')) : '';
-        const display = value || (scanning ? L('Reading…','جاري القراءة…') : L('Not detected','لم يُقرأ'));
+        const display = value || (field.key === 'value' && reading.barcode ? L('Verify barcode below','راجع الباركود أدناه') : scanning ? L('Reading…','جاري القراءة…') : L('Not detected','لم يُقرأ'));
         return `<div class="pv-field">
             <div><span>${L(...field.title)}</span>
                 ${editable ? `<button type="button" onclick="editPlateField('${task.id}','${slot}','${field.key}')">${value ? L('Edit','تعديل') : L('Enter','إدخال')}</button>` : ''}
@@ -9886,7 +10094,7 @@ function viewerReading(task, slot) {
     const message = pending ? L('Awaiting upload','في انتظار رفع الصورة') : scanning ? L('Scanning photo…','جاري فحص الصورة…') :
         plateFailures.has(key) ? L('Scan unavailable. Retry or enter manually.', 'تعذرت القراءة. أعد المحاولة أو أدخل البيانات يدوياً.') : '';
     return `<div data-serial-field="${escapeHtml(task.id+':'+slot)}" data-viewer="1" class="pv-readings">
-        ${fields}
+        ${fields}${barcodeHint(task, slot, editable)}
         <div class="pv-tools" aria-live="polite">${message ? `<small>${message}</small>` : ''}
         ${editable && !scanning && !pending ? `<button type="button" onclick="scanPlate('${task.id}','${slot}',null,true)"><i class="fa-solid fa-expand"></i> ${L('Rescan','إعادة القراءة')}</button>` : ''}</div>
     </div>`;
@@ -9911,7 +10119,7 @@ function plateField(task, slot, summary = false) {
     const status = scanning ? L('Reading…','جاري القراءة…') : !reading.value && !reading.model ? L('Needs review','يحتاج مراجعة') : '';
     return `<span data-serial-field="${escapeHtml(task.id + ':' + slot)}" data-summary="${Number(summary)}" class="block mt-1 text-xs normal-case break-words">
         ${summary && label && (details || scanning) ? `<span class="block font-bold">${L(...label)}</span>` : ''}
-        ${details}${!summary || scanning ? status : ''}
+        ${details}${barcodeHint(task, slot, editable)}${!summary || scanning ? status : ''}
         ${editable && !scanning ? `<button type="button" class="block w-full text-sky-600 underline py-1" onclick="scanPlate('${task.id}','${slot}')">${L('Scan photo','قراءة الصورة')}</button>` : ''}
     </span>`;
 }
@@ -9927,6 +10135,10 @@ function savePlate(task, slot, values, manual) {
     task.repairSerials ||= {};
     const old = task.repairSerials[slot];
     const record = { ...old };
+    if (values.barcode) {
+        record.barcode = values.barcode;
+        record.barcodeAt = Date.now();
+    }
     for (const field of plateFields) {
         if (values[field.key] === undefined || (!manual && record[field.manual])) continue;
         record[field.key] = values[field.key];
@@ -9934,7 +10146,7 @@ function savePlate(task, slot, values, manual) {
         record[field.time] = Math.max(Date.now(), (record[field.time] || 0) + 1);
     }
     task.repairSerials[slot] = record;
-    try { localStorage.setItem('ca_tasks', JSON.stringify(state.tasks)); }
+    try { localStorage.setItem('ca_tasks', JSON.stringify(state.allTasks)); }
     catch {
         task.repairSerials[slot] = old;
         showToast(L('Could not save the reading. Please retry.', 'تعذر حفظ البيانات. حاول مرة أخرى.'), 'error');
@@ -9942,11 +10154,11 @@ function savePlate(task, slot, values, manual) {
     refreshPlate(task, slot);
 }
 
-function editPlateField(id, slot, key) {
+function editPlateField(id, slot, key, useBarcode = false) {
     const task = state.tasks.find(t => t.id === id);
     const field = plateFields.find(f => f.key === key);
     if (!task || !field || !plateSource(task, slot) || !canChangePlate(task)) return;
-    const entered = prompt(L(...field.title), task.repairSerials?.[slot]?.[key] || '');
+    const entered = prompt(L(...field.title), task.repairSerials?.[slot]?.[useBarcode ? 'barcode' : key] || '');
     if (entered === null) return;
     const value = toAsciiDigits(entered).trim();
     if (value && !/^[a-zA-Z0-9 ._()+/-]{1,64}$/.test(value)) {
@@ -10400,8 +10612,8 @@ function scanPlate(id, slot, image, enhance = false, onlyMissing = false) {
     // now (Open + In Progress), so they don't have to wade through history to
     // see today's work.
     function renderTechHome() {
-        state.tasks = JSON.parse(localStorage.getItem('ca_tasks')) || state.tasks;
-        state.orders = JSON.parse(localStorage.getItem('ca_orders')) || state.orders;
+        state.allTasks = JSON.parse(localStorage.getItem('ca_tasks')) || state.allTasks;
+        state.allOrders = JSON.parse(localStorage.getItem('ca_orders')) || state.allOrders;
 
         if (!state.currentUser || state.currentUser.role !== 'technician') return;
 
@@ -10499,8 +10711,8 @@ function scanPlate(id, slot, image, enhance = false, onlyMissing = false) {
     // record of tasks they've already finished, distinct from Home (which only
     // shows what's still active).
     function renderTechDashboard() {
-        state.tasks = JSON.parse(localStorage.getItem('ca_tasks')) || state.tasks;
-        state.orders = JSON.parse(localStorage.getItem('ca_orders')) || state.orders;
+        state.allTasks = JSON.parse(localStorage.getItem('ca_tasks')) || state.allTasks;
+        state.allOrders = JSON.parse(localStorage.getItem('ca_orders')) || state.allOrders;
 
         if (!state.currentUser || state.currentUser.role !== 'technician') return;
 
@@ -10690,7 +10902,7 @@ function scanPlate(id, slot, image, enhance = false, onlyMissing = false) {
     }
 
     function saveTaskDelay(taskId) {
-        state.tasks = JSON.parse(localStorage.getItem('ca_tasks')) || state.tasks;
+        state.allTasks = JSON.parse(localStorage.getItem('ca_tasks')) || state.allTasks;
         const task = state.tasks.find(t => t.id === taskId);
         if (!task || !state.currentUser) return;
         if (state.currentUser.role !== 'technician' || !isTaskAssignedTo(task, state.currentUser.username)) {
@@ -10724,7 +10936,7 @@ function scanPlate(id, slot, image, enhance = false, onlyMissing = false) {
 
     // Takes the fix off hold (early, or after its delay date arrived).
     function resumeDelayedTask(taskId) {
-        state.tasks = JSON.parse(localStorage.getItem('ca_tasks')) || state.tasks;
+        state.allTasks = JSON.parse(localStorage.getItem('ca_tasks')) || state.allTasks;
         const task = state.tasks.find(t => t.id === taskId);
         if (!task || !state.currentUser) return;
         const isTaskManager = isTopAdmin(state.currentUser.role) || state.currentUser.role === 'hr';
@@ -11069,7 +11281,7 @@ function scanPlate(id, slot, image, enhance = false, onlyMissing = false) {
             showToast('Only the Admin or the Executive Director can rate employees.', 'error');
             return;
         }
-        state.tasks = JSON.parse(localStorage.getItem('ca_tasks')) || state.tasks;
+        state.allTasks = JSON.parse(localStorage.getItem('ca_tasks')) || state.allTasks;
         const task = state.tasks.find(t => t.id === taskId);
         if (!task || !isTaskAssignedTo(task, username)) return;
         task.laborRatings = task.laborRatings || {};
@@ -11630,6 +11842,7 @@ function scanPlate(id, slot, image, enhance = false, onlyMissing = false) {
                 }
             }
             const oldRole = editingUser.role;
+            if (limitedExecutive(editingUser)) editingUser.jobScope = 'non-ac';
             editingUser.name = name;
             editingUser.role = role;
             editingUser.position = position;
@@ -11884,8 +12097,8 @@ function scanPlate(id, slot, image, enhance = false, onlyMissing = false) {
 
     // Resolves with the technician's current position, or null (after telling them why) when location is off.
     function updateTaskStatus(taskId, newStatus, amountReceived, paymentMethod, acceptPos) {
-        state.tasks = JSON.parse(localStorage.getItem('ca_tasks')) || state.tasks;
-        state.orders = JSON.parse(localStorage.getItem('ca_orders')) || state.orders;
+        state.allTasks = JSON.parse(localStorage.getItem('ca_tasks')) || state.allTasks;
+        state.allOrders = JSON.parse(localStorage.getItem('ca_orders')) || state.allOrders;
 
         const task = state.tasks.find(item => item.id === taskId);
         if (!task) return;
@@ -11999,8 +12212,8 @@ function scanPlate(id, slot, image, enhance = false, onlyMissing = false) {
     // withdraw -> return. Pops a NEW unassigned task on the board for admin/Customer Services.
     // The customer keeps seeing "In Progress" (or "On The Way" for the return leg).
     function handOffTask(taskId, nextPhase) {
-        state.tasks = JSON.parse(localStorage.getItem('ca_tasks')) || state.tasks;
-        state.orders = JSON.parse(localStorage.getItem('ca_orders')) || state.orders;
+        state.allTasks = JSON.parse(localStorage.getItem('ca_tasks')) || state.allTasks;
+        state.allOrders = JSON.parse(localStorage.getItem('ca_orders')) || state.allOrders;
 
         const task = state.tasks.find(item => item.id === taskId);
         if (!task || !state.currentUser) return;
@@ -12061,7 +12274,7 @@ function scanPlate(id, slot, image, enhance = false, onlyMissing = false) {
             locationCoords: task.locationCoords || null,
             ...((task.source === 'arabi' || task.source === 'sheet') ? { source: task.source, customerName: task.customerName, phone: task.phone, address: task.address, fix: task.fix, notes: task.notes, folderId: task.folderId } : {})
         };
-        state.tasks.unshift(next);
+        state.allTasks.unshift(next);
 
         if (order) {
             order.status = getOrderStatusForTask(next, 'Open');
@@ -12188,7 +12401,7 @@ function scanPlate(id, slot, image, enhance = false, onlyMissing = false) {
     function checkTechNotifications() {
         const me = state.currentUser;
         if (!me || me.role !== 'technician') return;
-        state.tasks = JSON.parse(localStorage.getItem('ca_tasks')) || state.tasks;
+        state.allTasks = JSON.parse(localStorage.getItem('ca_tasks')) || state.allTasks;
         const key = `ca_task_seen_${me.username}`;
         let seen = {};
         try { seen = JSON.parse(localStorage.getItem(key)) || {}; } catch (e) { seen = {}; }
@@ -12346,6 +12559,7 @@ function scanPlate(id, slot, image, enhance = false, onlyMissing = false) {
     }
 
     function confirmResetTotalRevenue() {
+    if (nonAcView()) return;
         if (!state.currentUser || !isTopAdmin(state.currentUser.role)) {
             showToast('Only the head admin can reset revenue.', 'error');
             return;
@@ -12358,6 +12572,7 @@ function scanPlate(id, slot, image, enhance = false, onlyMissing = false) {
     }
 
     function executeRevenueReset() {
+    if (nonAcView()) return;
         closeRevenueResetModal();
         state.revenueResetBaseline = getAllRevenue();
         saveState();
@@ -13917,7 +14132,7 @@ function botDismissNudge() {
             insurancePaid: 'Waiting for admin approval'
         };
 
-        state.orders.unshift(newOrder);
+        state.allOrders.unshift(newOrder);
         saveState();
 
         if (document.getElementById('insuranceUnitRef')) document.getElementById('insuranceUnitRef').value = '';
