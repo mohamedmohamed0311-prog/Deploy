@@ -180,6 +180,18 @@ function cloudMergeById(remote, local, deletedSet, key) {
             const merged = Object.assign({}, l.repairPhotos);
             Object.keys(r.repairPhotos).forEach(slot => {
                 const rv = r.repairPhotos[slot], lv = merged[slot];
+                // Pair the serial and photo when a newer capture replaces an older cloud URL.
+                if (serialSlots.has(slot)) {
+                    const a = l.repairSerials?.[slot], b = r.repairSerials?.[slot];
+                    const localTime = a?.captured || 0, remoteTime = b?.captured || 0;
+                    if (localTime > remoteTime && lv) return;
+                    if (remoteTime > localTime || (b && (!a || (b.manual && !a.manual) ||
+                        (b.manual === a.manual && b.updated > a.updated)))) {
+                        l.repairSerials ||= {};
+                        l.repairSerials[slot] = b;
+                    }
+                    if (remoteTime > localTime) { merged[slot] = rv; return; }
+                }
                 // Different devices may still have `true` placeholders or old inline previews.
                 // Preserve the real cloud photo over those stale copies, and prefer a newer
                 // uploaded replacement when both devices have a photo URL.
@@ -201,7 +213,8 @@ function cloudMergeById(remote, local, deletedSet, key) {
             if (!l.techNotes || String(r.techNotes.at || '') > String(l.techNotes.at || '')) l.techNotes = r.techNotes;
         });
     }
-    return local.concat(extra);
+    const merged = local.concat(extra);
+    return withoutClearedArabi(key, merged);
 }
 
 // Passwords never leave the device (login is handled by Supabase Auth).
@@ -287,7 +300,8 @@ async function cloudPush(key) {
                 .from(CLOUD_TABLE).select('value,version').eq('key', key).maybeSingle();
             if (readErr) { cloudWarn(readErr); return; }
 
-            let local = cloudParse(localStorage.getItem(key));
+            const rawBeforePush = localStorage.getItem(key);
+            let local = cloudParse(rawBeforePush);
             if (local === null) return;
 
             const media = await cloudExternalizeMedia(local);
@@ -315,6 +329,12 @@ async function cloudPush(key) {
 
             cloud.versions[key] = newVersion;
             cloudSaveVersions();
+            // A clear or reimport during an upload must win over the in-flight snapshot.
+            if (['ca_tasks', 'ca_customer_folders', 'ca_import_ledger'].includes(key) &&
+                localStorage.getItem(key) !== rawBeforePush) {
+                cloudQueuePush(key);
+                return;
+            }
             delete cloud.deleted[key];
             // Keep this device identical to what is now in the cloud (merged items, uploaded media URLs).
             if (media.changed || toWrite !== local) {
@@ -355,6 +375,12 @@ function cloudApplyToState() {
     state.products = get('ca_products', state.products);
     state.services = get('ca_services', state.services);
     state.orders = get('ca_orders', state.orders);
+    for (const key of ['ca_tasks', 'ca_customer_folders']) {
+        const cached = get(key, null);
+        if (!cached) continue;
+        const clean = withoutClearedArabi(key, cached);
+        if (clean !== cached) localStorage.setItem(key, JSON.stringify(clean));
+    }
     state.tasks = get('ca_tasks', state.tasks);
     if (typeof loadAreas === 'function') state.areas = loadAreas();
     if (typeof loadAboutVideos === 'function') state.aboutVideos = loadAboutVideos();
@@ -395,6 +421,7 @@ async function cloudPull(first) {
             .from(CLOUD_TABLE).select('key,value,version').in('key', stale.map(s => s.key));
         if (rowsErr) { console.warn('[Cloud Sync] pull failed:', rowsErr.message); return false; }
         for (const row of rows || []) {
+            if (cloud.timers[row.key] || cloud.pushing[row.key]) continue;
             const localRaw = localStorage.getItem(row.key);
             const local = cloudParse(localRaw);
             const neverSynced = !cloud.versions[row.key];
@@ -409,6 +436,11 @@ async function cloudPull(first) {
                 const merged = localOnly.concat(row.value);
                 needsPush = localOnly.length > 0;
                 next = row.key === 'ca_users' ? cloudStripSecrets(row.key, merged) : merged;
+            }
+            if (row.key === 'ca_import_ledger' && Array.isArray(local) && Array.isArray(next)) {
+                const known = new Set(next.map(i => i.id));
+                const pending = local.filter(i => (i.id.startsWith('removed-arabi:') || i.id.startsWith('arabi:')) && !known.has(i.id));
+                if (pending.length) { next = next.concat(pending); needsPush = true; }
             }
             cloud.versions[row.key] = row.version;
             if (JSON.stringify(next) !== JSON.stringify(local)) {
@@ -731,7 +763,7 @@ function applianceOf(job) {
 }
 
 function applianceLabel(key) { return L(...APPLIANCES[key]); }
-function technicianOnly(task) { return applianceOf(task) !== 'ac'; }
+function isNonAcAppliance(task) { return applianceOf(task) !== 'ac'; }
 function applianceBadge(task) {
     return isFixTask(task) ? `<span class="inline-block rounded-lg px-2 py-1 text-xs font-bold bg-teal-50 text-teal-800 dark:bg-teal-950 dark:text-teal-200">${applianceLabel(applianceOf(task))}</span>` : '';
 }
@@ -958,7 +990,7 @@ function getTaskWaitingSince(task) {
 
 // A task counts as "not assigned" when nobody is on it, or the technician on it no longer exists.
 function isTaskUnassigned(task) {
-    return !(isValidAssignee(task.assignedTo) || (!technicianOnly(task) && isValidAssignee(task.assistantTo)));
+    return !(isValidAssignee(task.assignedTo) || isValidAssignee(task.assistantTo));
 }
 
 // A task can have a technician (assignedTo) and an assistant (assistantTo) working on it side by side.
@@ -990,12 +1022,12 @@ function getDelayState(task) {
 }
 
 function isTaskAssignedTo(task, username) {
-    return !!username && (task.assignedTo === username || (!technicianOnly(task) && task.assistantTo === username));
+    return !!username && (task.assignedTo === username || task.assistantTo === username);
 }
 
 // "@tech + @assistant" for display
 function formatTaskAssignees(task) {
-    return [task.assignedTo, technicianOnly(task) ? null : task.assistantTo].filter(Boolean).map(u => '@' + u).join(' + ');
+    return [task.assignedTo, task.assistantTo].filter(Boolean).map(u => '@' + u).join(' + ');
 }
 
 // Removes orders (and the tasks that belong to them). Used when a customer or order is deleted.
@@ -4802,7 +4834,7 @@ function renderOrderTaskBadgeBase(orderId) {
     if (task.status === 'Done') {
         const at = task.completedAt || task.completedDate;
         const canReturn = state.currentUser && (isTopAdmin(state.currentUser.role) || state.currentUser.role === 'hr');
-        const technicianUsers = state.users.filter(u => isPlainTechnician(u) || (!technicianOnly(task) && u.username === task.assignedTo));
+        const technicianUsers = state.users.filter(u => isPlainTechnician(u) || u.username === task.assignedTo);
         // One control: pick which technician it goes back to (defaults to
         // whoever did it), then Return — replaces the old plain "Return to
         // technician" button, which could only send it back to the same person.
@@ -4858,7 +4890,7 @@ function returnTaskToTechnician(taskId, newAssignee) {
     if (!task || task.status !== 'Done') return;
 
     const validTech = newAssignee && state.users.some(u => u.username === newAssignee && isPlainTechnician(u));
-    if (technicianOnly(task) && !validTech) return;
+    if (newAssignee && !validTech) return;
     if (validTech) { task.assignedTo = newAssignee; task.assignedBy = makeAssignerInfo(); }
 
     task.status = 'Open';
@@ -5766,7 +5798,7 @@ function buildTaskRow(task, technicianUsers, canManageTasks) {
     const loc = getTaskLocation(task);
     const waitingSince = getTaskWaitingSince(task);
     // Two lists: Assign Technician and Assign Assistant (both get the task).
-    const techOptions = technicianUsers.filter(u => isPlainTechnician(u) || (!technicianOnly(task) && u.username === task.assignedTo));
+    const techOptions = technicianUsers.filter(u => isPlainTechnician(u) || u.username === task.assignedTo);
     const assistantOptions = technicianUsers.filter(u => isAssistantUser(u) || u.username === task.assistantTo);
     const assignSelect = (kind, list, current, placeholder, warn) => `
         <select onchange="reassignTask('${task.id}', this.value, '${kind}')" style="text-align-last:center" class="block w-full text-center bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg px-2 py-1.5 text-xs ${warn}">
@@ -5779,7 +5811,7 @@ function buildTaskRow(task, technicianUsers, canManageTasks) {
     const assignedCell = (canManageTasks && task.status !== 'Done') ? `
         <div class="space-y-2 min-w-[190px]">
             <div>${roleLabel('fa-screwdriver-wrench', L('Technician', 'الفني'))}${assignSelect('technician', techOptions, task.assignedTo, L('Assign Technician', 'تعيين فني'), techWarn)}</div>
-            ${!technicianOnly(task) && (task.assignedTo || task.assistantTo) ? `<div>${roleLabel('fa-user-group', L('Assistant', 'المساعد'))}${assignSelect('assistant', assistantOptions, task.assistantTo, L('Assign Assistant', 'تعيين مساعد'), '')}</div>` : ''}
+            ${(task.assignedTo || task.assistantTo) ? `<div>${roleLabel('fa-user-group', L('Assistant', 'المساعد'))}${assignSelect('assistant', assistantOptions, task.assistantTo, L('Assign Assistant', 'تعيين مساعد'), '')}</div>` : ''}
         </div>
     ` : `<span class="font-bold">${formatTaskAssignees(task) || '—'}</span>`;
     const linkedOrder = task.orderId ? state.orders.find(o => o.id === task.orderId) : null;
@@ -8600,10 +8632,10 @@ async function handleArabiFile(input) {
     // Match it too: do not treat an already exported legacy request as a new job.
     state.tasks.filter(t => t.source === 'arabi').forEach(t => existingOrders.add(normalizeIntakeText(t.id || '')));
     const ledger = loadImportLedger();
+    const imported = new Set(ledger.map(item => item.id));
     const newLedger = [];
-    const folders = loadCustomerFolders();
     const known = buildKnownImportRows();
-    const usedIds = new Set(state.tasks.map(t => t.id));
+    const usedIds = new Set([...state.tasks.map(t => t.id), ...removedArabiIds()]);
     const batch = Date.now();
     const now = new Date();
     let added = 0, duplicates = 0, invalid = 0;
@@ -8620,18 +8652,19 @@ async function handleArabiFile(input) {
         }
         existing.add(key);
         known.add(r);
-        newLedger.push({ id: 'arabi:' + key });
+        const repeat = imported.has('arabi:' + key) || imported.has('removed-arabi:' + r.orderId);
+        if (!repeat) newLedger.push({ id: 'arabi:' + key });
         let id = createDateBasedId('TSK');
         while (usedIds.has(id)) id = createDateBasedId('TSK');
         usedIds.add(id);
-        const assignedUser = r.assigned && state.users.find(u => isPlainTechnician(u) &&
+        const assignedUser = !repeat && r.assigned && state.users.find(u => isPlainTechnician(u) &&
             (normalizeIntakeText(u.username) === normalizeIntakeText(r.assigned) ||
                 normalizeIntakeText(u.name) === normalizeIntakeText(r.assigned)));
         const joinedAddress = [r.building, r.address].filter(Boolean).join(' ').trim();
         created.push({
             id, title: r.fix, description: `Customer ${r.name || 'N/A'} — Address: ${joinedAddress || 'N/A'}.`,
             assignedTo: assignedUser ? assignedUser.username : '',
-            importedTechnicianAssigned: r.assigned || '',
+            importedTechnicianAssigned: repeat ? '' : (r.assigned || ''),
             createdBy: 'Arabi Sheet', createdDate: getLocalDateString(now), createdAt: now.toISOString(),
             unassignedSince: now.toISOString(), dueDate: '', priority: 'Normal', status: 'Open',
             orderId: '', orderType: 'Tech Fix Service', phase: 'repair', source: 'arabi',
@@ -8653,6 +8686,7 @@ async function handleArabiFile(input) {
         saveImportLedger(ledger.concat(newLedger));
         syncCustomerLogSources();
     }
+    arabiQuery = ''; arabiFilter = 'all'; arabiStatus = 'all'; arabiPage = 0;
     arabiLastResult = { file: file.name, added, duplicates, invalid };
     renderArabiPage();
     if (getCurrentViewId() === 'admin-dashboard') renderAdminDashboard();
@@ -8669,22 +8703,82 @@ function getArabiTasks() {
         .sort((a, b) => (b.arabiBatch || 0) - (a.arabiBatch || 0) || (a.arabiRow || 0) - (b.arabiRow || 0));
 }
 
-function deleteArabiRow(id) {
+// Device caches may contain a job after another device has removed it.
+// Remember only the deleted IDs so a new import of the same job is independent.
+function removedArabiIds() {
+    const prefix = 'removed-arabi:';
+    return new Set(loadImportLedger().filter(x => x.id.startsWith(prefix)).map(x => x.id.slice(prefix.length)));
+}
+
+function includeArabiHandoffs(tasks, ids) {
+    let previous;
+    do {
+        previous = ids.size;
+        tasks.forEach(t => { if (ids.has(t.parentTaskId)) ids.add(t.id); });
+    } while (ids.size !== previous);
+}
+
+function withoutClearedArabi(key, rows) {
+    if (key !== 'ca_tasks' && key !== 'ca_customer_folders') return rows;
+    const removed = removedArabiIds();
+    if (!removed.size) return rows;
+    if (key === 'ca_tasks') {
+        // Include handoffs made by a device that had not seen the deletion.
+        includeArabiHandoffs(rows, removed);
+        const kept = rows.filter(t => !(t.source === 'arabi' || t.parentTaskId) || !removed.has(t.id));
+        return kept.length === rows.length ? rows : kept;
+    }
+    let changed = false;
+    const kept = [];
+    for (const f of rows) {
+        const old = f.history || [];
+        const history = old.filter(h => !removed.has(h.taskId));
+        if (history.length === old.length) { kept.push(f); continue; }
+        changed = true;
+        const stillArabi = history.some(h => h.file === 'Arabi Sheet');
+        const tags = (f.tags || []).filter(tag => tag !== 'arabi' || stillArabi);
+        if (!history.length && !tags.length && f.source === 'arabi' && !f.insurance) continue;
+        kept.push({ ...f, history, tags, source: f.source === 'arabi' && tags.includes('ours') && !stillArabi ? 'account' : f.source });
+    }
+    return changed ? kept : rows;
+}
+
+function removeArabiJobs(rootId) {
     if (!canUseArabi()) return;
-    state.tasks = state.tasks.filter(t => t.id !== id && t.parentTaskId !== id);
-    saveState();
+    const tasks = JSON.parse(localStorage.getItem('ca_tasks')) || state.tasks;
+    const selected = tasks.filter(t => t.source === 'arabi' && (!rootId || t.id === rootId));
+    if (!selected.length) return;
+    const ids = new Set(selected.map(t => t.id));
+    includeArabiHandoffs(tasks, ids);
+    const ledger = new Map(loadImportLedger().map(entry => [entry.id, entry]));
+    const remember = id => ledger.set(id, { id });
+    ids.forEach(id => remember('removed-arabi:' + id));
+    selected.filter(t => !t.parentTaskId).forEach(t => remember('arabi:' + arabiTaskKey(t)));
+    saveImportLedger([...ledger.values()]);
+    state.tasks = withoutClearedArabi('ca_tasks', tasks);
+    state.customerFolders = withoutClearedArabi('ca_customer_folders', loadCustomerFolders());
+    localStorage.setItem('ca_tasks', JSON.stringify(state.tasks));
+    localStorage.setItem('ca_customer_folders', JSON.stringify(state.customerFolders));
+    arabiLastResult = null;
+    if (!rootId) { arabiQuery = ''; arabiFilter = 'all'; arabiStatus = 'all'; arabiPage = 0; }
     renderArabiPage();
     if (getCurrentViewId() === 'admin-dashboard') renderAdminDashboard();
 }
 
+function deleteArabiRow(id) {
+    if (!id || !canUseArabi()) return;
+    if (confirm(L('Delete this request and all its assignments?', 'حذف هذا الطلب وكل تكليفاته؟'))) removeArabiJobs(id);
+}
+
 function clearArabiRows() {
     if (!canUseArabi()) return;
-    if (!confirm(L('Remove ALL Arabi rows and their tasks?', 'حذف كل صفوف عربي ومهامها؟'))) return;
-    state.tasks = state.tasks.filter(t => t.source !== 'arabi');
-    saveState();
-    arabiLastResult = null;
-    renderArabiPage();
+    if (confirm(L('Delete all Arabi requests, including completed jobs, handoffs and assignments? Reuploaded jobs will need new assignments.',
+        'حذف جميع طلبات العربي، بما فيها المكتملة والتحويلات والتكليفات؟ عند رفعها مرة أخرى ستحتاج إلى تعيين الفريق من جديد.'))) removeArabiJobs();
 }
+
+let arabiStatus = 'all', arabiPage = 0;
+let arabiQuery = '';
+let arabiFilter = 'all';
 
 function renderArabiPage() {
     const box = document.getElementById('arabiPageBody');
@@ -8702,21 +8796,11 @@ function renderArabiPage() {
             ${res.invalid ? ` · ${L('rows skipped (missing fix / name)', 'صفوف متخطاة (بدون عطل / اسم)')} <span class="text-red-500">${res.invalid}</span>` : ''}
         </p>` : '';
 
-    const body = rows.length ? rows.map(t => {
-        const values = systemOrderExcelRow(makeArabiOrder(t));
-        const current = getArabiCurrentTask(t);
-        return `<tr class="hover:bg-slate-50 dark:hover:bg-slate-800/40">
-            ${values.map((v, i) => `<td class="p-3 align-top whitespace-pre-wrap min-w-[110px] ${i === 0 ? 'font-mono text-sky-600 font-bold' : 'text-slate-600 dark:text-slate-300'}">${escapeHtml(v)}</td>`).join('')}
-            <td class="p-3">${renderTaskStatusBadge(current.status)}</td>
-            <td class="p-3"><button type="button" onclick="deleteArabiRow('${t.id}')" class="text-red-500 hover:text-red-600 px-2 py-1.5 rounded-lg hover:bg-red-50 dark:hover:bg-slate-800 transition" title="${L('Delete row','حذف الصف')}"><i class="fa-solid fa-trash-can"></i></button></td>
-        </tr>`;
-    }).join('') : `<tr><td colspan="17" class="text-center p-8 text-slate-400 font-bold">${L('No Arabi rows yet. Upload an Excel sheet above.', 'لا توجد صفوف بعد. ارفع ملف إكسل بالأعلى.')}</td></tr>`;
-
     box.innerHTML = `
         <div class="bg-white dark:bg-slate-900 p-6 rounded-2xl border border-slate-200 dark:border-slate-800 space-y-4">
             <div>
-                <h1 class="text-2xl font-bold">${L('Arabi Extraction', 'استخراج عربي')}</h1>
-                <p class="text-xs text-slate-500 dark:text-slate-400">${L('Upload the 15-column Orders & Repairs Excel (.xlsx, .xls, .csv). Old Arabi files (Name, Phone, Address, Fix) still work. Uploading the same file again imports only NEW Order IDs/rows.', 'ارفع ملف الطلبات والصيانة بصيغة ١٥ عمود (.xlsx أو .xls أو .csv). الملفات القديمة مدعومة أيضًا. عند إعادة رفع الملف تتم إضافة الطلبات الجديدة فقط دون تكرار.')}</p>
+                <h1 class="font-bold text-xl">${L('Arabi service requests', 'طلبات صيانة العربي')}</h1>
+                <p class="text-slate-500 mt-1">${L('Upload Excel or CSV. Only new requests are added.', 'ارفع ملف إكسل أو CSV. تُضاف الطلبات الجديدة فقط.')}</p>
             </div>
             <div class="flex flex-wrap items-center gap-3">
                 <label class="inline-flex items-center gap-2 px-5 py-3 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-xl text-xs cursor-pointer transition shadow-sm">
@@ -8732,21 +8816,101 @@ function renderArabiPage() {
         </div>
         <div class="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 overflow-hidden shadow-sm">
             <div class="p-5 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between">
-                <h3 class="font-bold text-sm">${L('Extracted rows', 'الصفوف المستخرجة')}</h3>
-                <span class="text-[11px] font-bold px-2.5 py-1 rounded-full bg-sky-100 dark:bg-sky-950 text-sky-700 dark:text-sky-400">${rows.length}</span>
+                <h3 class="font-bold text-sm">${L('Imported requests', 'الطلبات المستوردة')}</h3>
+                <span id="arabiCount" class="text-xs font-bold text-sky-600"></span>
             </div>
-            <div class="overflow-x-auto overflow-y-auto max-h-[560px] custom-scrollbar">
-                <table class="min-w-max text-left border-collapse text-xs">
-                    <thead class="sticky top-0 z-10">
-                        <tr class="bg-slate-50 dark:bg-slate-800 border-b border-slate-200 dark:border-slate-800 text-slate-400 font-bold uppercase">
-                            ${(state.currentLang === 'ar' ? SYSTEM_EXCEL_HEADERS_AR : SYSTEM_EXCEL_HEADERS).map(h => `<th class="p-3 whitespace-nowrap text-[10px]">${escapeHtml(h)}</th>`).join('')}
-                            <th class="p-3">${L('Status','الحالة')}</th><th class="p-3"></th>
-                        </tr>
-                    </thead>
-                    <tbody class="divide-y divide-slate-100 dark:divide-slate-800">${body}</tbody>
-                </table>
+            <div class="p-4 flex flex-wrap items-center gap-3">
+                <input type="search" value="${escapeHtml(arabiQuery)}" oninput="arabiQuery=this.value;arabiPage=0;renderArabiCards()"
+                    aria-label="${L('Search requests','بحث في الطلبات')}" placeholder="${L('Search customer, phone, order, area, issue or team…','ابحث بالاسم أو الهاتف أو الطلب أو المنطقة أو العطل أو الفريق…')}"
+                    class="min-w-0 w-full sm:flex-1 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-4 py-3 text-sm">
+                <select aria-label="${L('Appliance','الجهاز')}" id="arabiAppliance" onchange="arabiFilter=this.value;arabiPage=0;renderArabiCards()"
+                    class="rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3 py-3 text-xs font-bold">
+                    <option value="all">${L('All appliances','كل الأجهزة')}</option>
+                    ${Object.keys(APPLIANCES).map(k => `<option value="${k}" ${arabiFilter === k ? 'selected' : ''}>${applianceLabel(k)}</option>`).join('')}
+                </select>
             </div>
+            <div id="sheetTabs" class="sheet-tabs"></div><div id="arabiCards"></div>
         </div>`;
+    renderArabiCards(rows);
+}
+
+function renderArabiCards(rows = getArabiTasks()) {
+    const box = document.getElementById('arabiCards');
+    if (!box || !canUseArabi()) return;
+    const query = normalizeIntakeText(arabiQuery);
+    const names = new Map(state.users.map(u => [u.username, u.name || u.username]));
+    const name = username => names.get(username) || username || '';
+    const current = new Map();
+    // Index the handoffs once per render, including multi-step workshop jobs.
+    const byId = new Map(state.tasks.map(t => [t.id, t]));
+    for (const t of state.tasks) {
+        if (t.source !== 'arabi') continue;
+        let root = t;
+        for (let i = 0; i < 12 && byId.has(root.parentTaskId); i++) root = byId.get(root.parentTaskId);
+        const old = current.get(root.id);
+        if (!old || (old.status === 'Done' && (t.status !== 'Done' || String(t.createdAt) > String(old.createdAt)))) current.set(root.id, t);
+    }
+    const matching = rows.filter(t => {
+        if (arabiFilter !== 'all' && applianceOf(t) !== arabiFilter) return false;
+        if (!query) return true;
+        const job = current.get(t.id) || t;
+        return normalizeIntakeText([t.customerName, t.phone, t.address, t.areaCode, t.id, t.arabiOrderId, t.sapNumber,
+            t.fix, t.notes, t.officeNotes, job.assignedTo, job.assistantTo, name(job.assignedTo), name(job.assistantTo),
+            applianceLabel(applianceOf(t))].join(' ')).includes(query);
+    });
+    const stages = {
+        all: L('All', 'الكل'), unassigned: L('Unassigned', 'غير مسند'), assigned: L('Assigned','مسند'),
+        active: L('In progress','قيد التنفيذ'), delayed: L('Delayed','مؤجل'), returned: L('Returned','عائد'), done: L('Done','مكتمل')
+    };
+    const stageOf = job => getDelayState(job) || (job.status === 'Done' ? 'done' :
+        job.status === 'In Progress' ? 'active' : isTaskUnassigned(job) ? 'unassigned' : 'assigned');
+    const counts = { all: matching.length };
+    const visible = matching.filter(t => {
+        const stage = stageOf(current.get(t.id) || t);
+        counts[stage] = (counts[stage] || 0) + 1;
+        return arabiStatus === 'all' || stage === arabiStatus;
+    });
+    document.getElementById('sheetTabs').innerHTML = Object.entries(stages).map(([key, title]) =>
+        `<button type="button" aria-pressed="${key === arabiStatus}" onclick="arabiStatus='${key}';arabiPage=0;renderArabiCards()">${title} <b>${counts[key] || 0}</b></button>`).join('');
+    document.getElementById('arabiCount').textContent = visible.length + ' / ' + rows.length;
+    if (!visible.length) {
+        box.innerHTML = `<p class="p-8 text-center text-slate-500">${rows.length ? L('No matching requests.','لا توجد طلبات مطابقة.') : L('Upload a sheet to see requests here.','ارفع ملفاً لعرض الطلبات هنا.')}</p>`;
+        return;
+    }
+    const size = 25;
+    const pages = Math.ceil(visible.length / size);
+    arabiPage = Math.min(Math.max(0, arabiPage), pages - 1);
+    const labels = [L('Order','الطلب'), L('Customer & address','العميل والعنوان'), L('Appliance & issue','الجهاز والعطل'),
+        L('Team','الفريق'), L('Status','الحالة'), L('Actions','إجراءات')];
+    const rowsHtml = visible.slice(arabiPage * size, (arabiPage + 1) * size).map(t => {
+        const job = current.get(t.id) || t;
+        const stage = stageOf(job);
+        const detail = `openArabiRequestDetailsModal('${t.id}')`;
+        return `<tr>
+            <td class="sheet-order"><button type="button" dir="ltr" onclick="${detail}">${escapeHtml(t.arabiOrderId || acId(t.id))}</button>
+                <small>${escapeHtml(t.arabiDate || t.createdDate || '')}</small></td>
+            <td class="sheet-customer"><strong dir="auto">${escapeHtml(t.customerName || '—')}</strong>
+                ${t.phone ? `<bdi dir="ltr">${escapeHtml(t.phone)}</bdi>` : ''}
+                <small dir="auto">${escapeHtml(t.address || '—')}</small>
+                ${t.areaCode ? `<small>${L('Area','المنطقة')} · ${escapeHtml(t.areaCode)}</small>` : ''}</td>
+            <td class="sheet-issue"><span class="sheet-type">${applianceLabel(applianceOf(t))}</span>
+                <strong dir="auto">${escapeHtml(t.fix || t.title)}</strong>
+                ${t.callCenterNotes ? `<small dir="auto">${escapeHtml(t.callCenterNotes)}</small>` : ''}</td>
+            <td class="sheet-team"><small>${L('Technician','الفني')}</small>${escapeHtml(name(job.assignedTo) || '—')}
+                <small>${L('Helper','المساعد')}</small>${escapeHtml(name(job.assistantTo) || '—')}</td>
+            <td class="sheet-status"><span class="sheet-pill" data-stage="${stage}">${stages[stage]}</span>
+                <small>${escapeHtml(getPhaseLabel(getTaskPhase(job)))}</small></td>
+            <td class="sheet-actions"><button type="button" onclick="${detail}">${L('Details','التفاصيل')}</button>
+                <button type="button" aria-label="${L('Delete request','حذف الطلب')}" onclick="deleteArabiRow('${t.id}')"><i class="fa-solid fa-trash-can"></i></button></td>
+        </tr>`;
+    }).join('');
+    box.innerHTML = `<div class="sheet-scroll"><table class="sheet-table"><thead><tr>${labels.map(label => `<th scope="col">${label}</th>`).join('')}</tr></thead>
+        <tbody>${rowsHtml}</tbody></table></div>
+        ${pages > 1 ? `<div class="sheet-pages">
+            <button type="button" ${arabiPage ? '' : 'disabled'} onclick="arabiPage--;renderArabiCards()">${L('Previous','السابق')}</button>
+            <bdi>${arabiPage+1} / ${pages}</bdi>
+            <button type="button" ${arabiPage+1 === pages ? 'disabled' : ''} onclick="arabiPage++;renderArabiCards()">${L('Next','التالي')}</button>
+        </div>` : ''}`;
 }
 
 // ================= LIVE LOCATIONS (technicians + assistants -> Map page) =================
@@ -9541,7 +9705,164 @@ const APPLIANCE_PHOTO_SLOTS = [
 function repairPhotoSlots(task) {
     // Older completed imports may have been photographed with the original AC form.
     if (!task.appliance && task.status === 'Done' && REPAIR_PHOTO_SLOTS.some(([k]) => task.repairPhotos?.[k])) return REPAIR_PHOTO_SLOTS;
-    return technicianOnly(task) ? APPLIANCE_PHOTO_SLOTS : REPAIR_PHOTO_SLOTS;
+    return isNonAcAppliance(task) ? APPLIANCE_PHOTO_SLOTS : REPAIR_PHOTO_SLOTS;
+}
+
+// Read serial plates on the device. Only the existing repair-photo upload sends images.
+const serialSlots = new Set(['serial', 'fanSerial', 'compressorSerial']);
+const serialScans = new Map();
+const photoSelections = new Map();
+let ocrQueue = Promise.resolve();
+let ocrWorker, ocrIdleTimer;
+
+function serialFromText(raw) {
+    const lines = toAsciiDigits(String(raw || '')).toUpperCase().split(/[\r\n]+/).map(s => s.trim()).filter(Boolean);
+    const marker = /\b(?:SERIAL(?:\s*(?:NUMBER|NO\.?|NUM|#))?|S\s*[./\\-]\s*N|SN|S\.?N\.?O)(?=[\s.:#=-]|$)/;
+    function code(line) {
+        const token = (line.replace(/^[\s.:#=-]+/, '').match(/^[A-Z0-9][A-Z0-9./_-]{3,46}[A-Z0-9]/) || [])[0];
+        return token && /\d/.test(token) && !/^(?:MODEL|VOLTAGE|POWER|DATE|RATED|PART|TYPE)|^\d{4}[-/]\d{1,2}[-/]\d{1,2}$/.test(token) ? token : '';
+    }
+    const found = new Set();
+    lines.forEach((line, i) => {
+        const label = marker.exec(line);
+        if (!label) return;
+        const rest = line.slice(label.index + label[0].length).replace(/^[\s.:#=-]+/, '');
+        const candidate = rest || lines[i + 1] || '';
+        // Do not silently truncate a serial split into multiple numeric groups.
+        const value = /^[A-Z0-9._/-]+\s+[A-Z0-9-]*\d/.test(candidate) ? '' : code(candidate);
+        if (value) found.add(value);
+    });
+    if (found.size) return found.size === 1 ? [...found][0] : '';
+    // A tightly cropped plate may contain just one code, without its label.
+    if (lines.length === 1 && /^[A-Z0-9._/-]{7,48}$/.test(lines[0])) return code(lines[0]);
+    return '';
+}
+
+async function recognizeSerial(image) {
+    clearTimeout(ocrIdleTimer);
+    let deadline;
+    const work = async () => {
+        if (!window.Tesseract) await new Promise((resolve, reject) => {
+            const tag = document.createElement('script');
+            tag.src = 'https://cdn.jsdelivr.net/npm/tesseract.js@6.0.1/dist/tesseract.min.js';
+            tag.onload = resolve;
+            tag.onerror = reject;
+            document.head.appendChild(tag);
+        });
+        if (expired) return '';
+        if (!ocrWorker) {
+            const worker = await window.Tesseract.createWorker('eng', 1, { errorHandler: () => {} });
+            if (expired) { worker.terminate(); return ''; }
+            ocrWorker = worker;
+            await worker.setParameters({ tessedit_pageseg_mode: '11' });
+        }
+        if (expired) return '';
+        const result = await ocrWorker.recognize(image);
+        return serialFromText(result.data.text);
+    };
+    let expired = false;
+    function release() {
+        if (ocrWorker) ocrWorker.terminate();
+        ocrWorker = null;
+    }
+    try {
+        return await Promise.race([work(), new Promise((_, reject) => {
+            deadline = setTimeout(() => reject(new Error('OCR timeout')), 60000);
+        })]);
+    } catch (e) {
+        expired = true;
+        release();
+        return '';
+    } finally {
+        clearTimeout(deadline);
+        ocrIdleTimer = setTimeout(release, 45000);
+    }
+}
+
+function canChangeSerial(task) {
+    const u = state.currentUser;
+    return u && (isTopAdmin(u.role) || u.role === 'hr' ||
+        (u.role === 'technician' && isTaskAssignedTo(task, u.username)));
+}
+
+function serialField(task, slot, summary = false) {
+    if (!serialSlots.has(slot) || !task.repairPhotos?.[slot]) return '';
+    const record = task.repairSerials?.[slot];
+    const scanning = serialScans.has(repairPhotoDbKey(task.id, slot));
+    const value = record?.value || '';
+    const label = repairPhotoSlots(task).find(([k]) => k === slot)?.[1];
+    if (!label) return '';
+    const status = scanning ? L('Reading…', 'جاري القراءة…') :
+        value ? (record.manual ? L('Confirmed', 'تم التأكيد') : L('Auto · check', 'تلقائي · راجع الرقم')) :
+        L('Needs review', 'يحتاج مراجعة');
+    const actions = !summary && canChangeSerial(task) ?
+        '<span class="flex flex-wrap gap-2 justify-center mt-1">' +
+        '<button type="button" class="text-sky-600 font-bold underline py-1" onclick="editRepairSerial(\'' + task.id + '\',\'' + slot + '\')">' +
+        (value ? L('Check / edit', 'مراجعة وتعديل') : L('Enter serial', 'إدخال الرقم')) + '</button>' +
+        (!scanning && !value ? '<button type="button" class="text-sky-600 font-bold underline py-1" onclick="scanRepairSerial(\'' + task.id + '\',\'' + slot + '\')">' + L('Scan', 'قراءة') + '</button>' : '') + '</span>' : '';
+    return '<span data-serial-field="' + escapeHtml(task.id + ':' + slot) + '" data-summary="' + Number(summary) + '" class="block mt-1 text-xs normal-case break-all">' +
+        (summary ? '<span class="block text-[10px] font-bold">' + L(...label) + '</span>' : '') +
+        (value ? '<bdi dir="ltr" class="block font-mono font-bold select-all">' + escapeHtml(value) + '</bdi>' : '') +
+        '<span class="text-[10px] text-slate-500 dark:text-slate-300">' + status + '</span>' + actions + '</span>';
+}
+
+function refreshSerialFields(task, slot) {
+    document.querySelectorAll('[data-serial-field]').forEach(el => {
+        if (el.dataset.serialField === task.id + ':' + slot)
+            el.outerHTML = serialField(task, slot, el.dataset.summary === '1');
+    });
+}
+
+function storeSerial(task, slot, value, manual) {
+    task.repairSerials ||= {};
+    const old = task.repairSerials[slot];
+    task.repairSerials[slot] = { captured: old?.captured || 0, updated: Date.now(), value, manual };
+    try {
+        localStorage.setItem('ca_tasks', JSON.stringify(state.tasks));
+    } catch {
+        task.repairSerials[slot] = old;
+        showToast(L('Serial could not be saved. Please retry.', 'تعذر حفظ الرقم. حاول مرة أخرى.'), 'error');
+    }
+    refreshSerialFields(task, slot);
+}
+
+function editRepairSerial(id, slot) {
+    const task = state.tasks.find(t => t.id === id);
+    if (!task || !serialSlots.has(slot) || !task.repairPhotos?.[slot] || !canChangeSerial(task)) return;
+    const entered = prompt(L('Check the serial against the photo', 'راجع الرقم التسلسلي مع الصورة'), task.repairSerials?.[slot]?.value || '');
+    if (entered === null) return;
+    const value = toAsciiDigits(entered).trim();
+    if (value && !/^[a-zA-Z0-9 ._/-]{1,64}$/.test(value)) {
+        showToast(L('Check the serial format.', 'راجع صيغة الرقم التسلسلي.'), 'error');
+        return;
+    }
+    serialScans.delete(repairPhotoDbKey(id, slot));
+    storeSerial(task, slot, value, !!value);
+}
+
+function scanRepairSerial(id, slot, image) {
+    const task = state.tasks.find(t => t.id === id);
+    if (!task || !serialSlots.has(slot) || !canChangeSerial(task)) return;
+    const source = image || task.repairPhotos?.[slot];
+    if (typeof source !== 'string' || !/^(data:image\/|https:\/\/)/i.test(source)) return;
+    const key = repairPhotoDbKey(id, slot);
+    const scan = Symbol();
+    const captured = task.repairSerials?.[slot]?.captured || 0;
+    serialScans.set(key, scan);
+    refreshSerialFields(task, slot);
+    ocrQueue = ocrQueue.catch(() => {}).then(async () => {
+        if (serialScans.get(key) !== scan) return;
+        const value = await recognizeSerial(source);
+        if (serialScans.get(key) !== scan) return;
+        serialScans.delete(key);
+        const current = state.tasks.find(t => t.id === id);
+        if (!current) return;
+        const record = current.repairSerials?.[slot];
+        if (value && canChangeSerial(current) && (record?.captured || 0) === captured &&
+            !record?.manual && (captured || current.repairPhotos?.[slot] === source)) storeSerial(current, slot, value, false);
+        else refreshSerialFields(current, slot);
+    });
+    return ocrQueue;
 }
 
     // Store compressed previews in the task's cloud-synced record so the admin
@@ -9575,20 +9896,24 @@ function repairPhotoSlots(task) {
         return repairPhotoDbPromise;
     }
 
-    function saveRepairPhotoToDb(taskId, slot, dataUrl) {
+    function saveRepairPhotoToDb(taskId, slot, dataUrl, captured) {
         return openRepairPhotoDb().then(db => new Promise((resolve, reject) => {
             const tx = db.transaction(REPAIR_PHOTO_STORE, 'readwrite');
-            tx.objectStore(REPAIR_PHOTO_STORE).put(dataUrl, repairPhotoDbKey(taskId, slot));
+            tx.objectStore(REPAIR_PHOTO_STORE).put(captured ? { captured, dataUrl } : dataUrl, repairPhotoDbKey(taskId, slot));
             tx.oncomplete = resolve;
             tx.onerror = () => reject(tx.error);
         }));
     }
 
-    function loadRepairPhotoFromDb(taskId, slot) {
+    function loadRepairPhotoFromDb(taskId, slot, captured) {
         return openRepairPhotoDb().then(db => new Promise((resolve, reject) => {
             const tx = db.transaction(REPAIR_PHOTO_STORE, 'readonly');
             const req = tx.objectStore(REPAIR_PHOTO_STORE).get(repairPhotoDbKey(taskId, slot));
-            req.onsuccess = () => resolve(req.result || null);
+            req.onsuccess = () => {
+                const item = req.result;
+                if (captured && item?.captured !== captured) return resolve(null);
+                resolve(item?.dataUrl || item || null);
+            };
             req.onerror = () => reject(req.error);
         }));
     }
@@ -9634,18 +9959,19 @@ function repairPhotoSlots(task) {
         const count = getRepairPhotoCount(task);
         const pending = repairPhotoSlots(task).filter(([slot]) => (task.repairPhotos || {})[slot] === true).length;
         if (!count && !pending) return '';
+        const serials = repairPhotoSlots(task).map(([slot]) => serialField(task, slot, true)).join('');
         const photoLabel = count ? `${L('Photos', 'الصور')} (${count})` : L('Photos awaiting sync', 'صور بانتظار المزامنة');
         if (compact) {
             return `<button type="button" onclick="openPhotoViewerModal('${task.id}')"
             class="mt-1 inline-flex items-center gap-1 text-[9px] font-extrabold text-sky-600 dark:text-sky-400 hover:underline uppercase tracking-wide">
             <i class="fa-solid fa-images"></i> ${photoLabel}
-        </button>`;
+        </button>${serials}`;
         }
         return `
         <button type="button" onclick="openPhotoViewerModal('${task.id}')"
             class="inline-flex items-center gap-1.5 text-[11px] font-bold bg-sky-50 hover:bg-sky-100 text-sky-600 dark:bg-sky-950/40 dark:hover:bg-sky-950 dark:text-sky-400 rounded-lg px-2.5 py-1.5 transition">
             <i class="fa-solid fa-images"></i> ${photoLabel}
-        </button>`;
+        </button>${serials}`;
     }
 
     // Opens the shared photo viewer modal (defined in CoolingArt.html as
@@ -9670,13 +9996,14 @@ function repairPhotoSlots(task) {
         const body = document.getElementById('photoViewerBody');
         if (body) {
             body.innerHTML = `
-        <div class="grid grid-cols-2 ${technicianOnly(task) ? '' : 'sm:grid-cols-4'} gap-3">
+        <div class="grid grid-cols-2 ${isNonAcAppliance(task) ? '' : 'sm:grid-cols-4'} gap-3">
             ${repairPhotoSlots(task).map(([key, lbl]) => photos[key] ? `
                 <div class="space-y-1">
                     <button type="button" onclick="renderPhotoZoom('${key}')" class="block w-full">
                         ${repairPhotoImgHtml(taskId, key, 'w-full h-32 object-cover rounded-xl border border-slate-200 dark:border-slate-700 hover:opacity-90 transition bg-slate-100 dark:bg-slate-800', photos[key])}
                     </button>
                     <span class="block text-[10px] font-bold text-slate-400 text-center">${escapeHtml(L(lbl[0], lbl[1]))}</span>
+                    ${serialField(task, key)}
                 </div>` : '').join('')}
         </div>`;
         }
@@ -9702,6 +10029,7 @@ function repairPhotoSlots(task) {
             </button>
             ${repairPhotoImgHtml(taskId, key, 'w-full max-h-[65vh] object-contain rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950', photos[key])}
             <span class="block text-[11px] font-bold text-slate-400 text-center">${escapeHtml(L(lbl[0], lbl[1]))}</span>
+                    ${serialField(task, key)}
         </div>`;
         }
     }
@@ -9724,11 +10052,12 @@ function repairPhotoSlots(task) {
         return `
     <div class="rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 p-3 space-y-2">
         <span class="block text-[10px] font-extrabold uppercase text-slate-500"><i class="fa-solid fa-camera me-1"></i>${L(`Add ${repairPhotoSlots(task).length} repair photos before finishing`, `أضف ${repairPhotoSlots(task).length} صور قبل إنهاء المهمة`)}</span>
-        <div class="grid grid-cols-1 sm:grid-cols-2 ${technicianOnly(task) ? '' : 'lg:grid-cols-4'} gap-3 text-[10px]">
+        <div class="grid grid-cols-1 sm:grid-cols-2 ${isNonAcAppliance(task) ? '' : 'lg:grid-cols-4'} gap-3 text-[10px]">
             ${repairPhotoSlots(task).map(([key, lbl]) => `
                 <div class="space-y-1.5 p-2 bg-white dark:bg-slate-900 rounded-lg border border-slate-200 dark:border-slate-800 shadow-sm">
                     <span class="block font-bold text-slate-600 dark:text-slate-300 truncate">${escapeHtml(L(lbl[0], lbl[1]))}</span>
                     ${photos[key] ? repairPhotoImgHtml(task.id, key, 'w-full h-16 object-cover rounded-lg border border-emerald-300 dark:border-emerald-700 mb-1 bg-slate-100 dark:bg-slate-800', photos[key]) : ''}
+                    ${serialSlots.has(key) && !photos[key] ? `<span class="block text-slate-500">${L('Fill the frame with the S/N label. Avoid glare.', 'قرّب الكاميرا من الرقم التسلسلي وتجنب انعكاس الضوء.')}</span>` : serialField(task, key)}
                     ${photos[key] === true ? `<span class="block text-amber-600">${L('Waiting for upload from this phone', 'بانتظار رفع الصورة من الهاتف')}</span>` :
                         (typeof photos[key] === 'string' && photos[key].startsWith('data:image/') ? `<span class="block text-amber-600">${L('Preview saved; cloud sync pending', 'النسخة المصغرة محفوظة؛ رفع السحابة معلق')}</span>` :
                         (typeof photos[key] === 'string' && photos[key].startsWith('https://') ? `<span class="block text-emerald-600">${L('Uploaded', 'تم الرفع')}</span>` : ''))}
@@ -9754,17 +10083,27 @@ function repairPhotoSlots(task) {
         input.value = '';
         const target = state.tasks.find(t => t.id === taskId);
         if (!target || !repairPhotoSlots(target).some(([slot]) => slot === key)) return;
+        const photoKey = repairPhotoDbKey(taskId, key);
+        const selection = Symbol();
+        photoSelections.set(photoKey, selection);
         try {
-            const dataUrl = await readImageFileAsDataUrl(file, 1000, 0.80);
+            const dataUrl = await readImageFileAsDataUrl(file, serialSlots.has(key) ? 1600 : 1000, serialSlots.has(key) ? 0.92 : 0.80);
+            if (photoSelections.get(photoKey) !== selection) return;
             repairPhotoCache[repairPhotoDbKey(taskId, key)] = dataUrl;
-            // IndexedDB stores the original resized photo for recovery on this phone.
-            await saveRepairPhotoToDb(taskId, key, dataUrl).catch(err => {
+            const captured = serialSlots.has(key) ? Math.max(Date.now(), (target.repairSerials?.[key]?.captured || 0) + 1) : undefined;
+            // Store the capture version with the backup so a retry can't upload a previous serial plate.
+            await saveRepairPhotoToDb(taskId, key, dataUrl, captured).catch(err => {
                 console.warn('[Repair photo] IndexedDB backup failed:', err);
             });
             const small = await shrinkDataUrl(dataUrl, 480, 0.45);
             const task = state.tasks.find(t => t.id === taskId);
-            if (!task) return;
+            if (!task || photoSelections.get(photoKey) !== selection) return;
             task.repairPhotos = { ...(task.repairPhotos || {}), [key]: small };
+            if (serialSlots.has(key)) {
+                task.repairSerials ||= {};
+                task.repairSerials[key] = { captured, updated: captured, value: '', manual: false };
+                scanRepairSerial(taskId, key, dataUrl);
+            }
             try { saveState(); }
             catch (storageError) {
                 // Even if the phone's browser storage is full, still try to upload the
@@ -9775,16 +10114,18 @@ function repairPhotoSlots(task) {
             else if (getCurrentViewId() === 'tech-dashboard') renderTechDashboard();
             else renderAdminDashboard();
             // Upload and validate. If it fails, the compact shared copy remains visible.
-            await uploadRepairPhotoToCloud(taskId, key, dataUrl);
+            await uploadRepairPhotoToCloud(taskId, key, dataUrl, captured);
         } catch (err) {
             console.warn('[Repair photo] failed to process image:', err);
             showToast(L('Could not save the photo. Please take it again.', 'تعذر حفظ الصورة. يرجى التقاطها مرة أخرى.'), 'error');
+        } finally {
+            if (photoSelections.get(photoKey) === selection) photoSelections.delete(photoKey);
         }
     }
 
     // Public links only work if the Storage bucket is public and the authenticated
     // technician has INSERT permission. Check readability before publishing the URL.
-    async function uploadRepairPhotoToCloud(taskId, slot, dataUrl) {
+    async function uploadRepairPhotoToCloud(taskId, slot, dataUrl, captured) {
         if (!supabaseClient) return false;
         try {
             const blob = await (await fetch(dataUrl)).blob();
@@ -9799,7 +10140,7 @@ function repairPhotoSlots(task) {
                 throw new Error('Uploaded image cannot be viewed publicly. Check site-media bucket visibility and read policy.');
             }
             const task = state.tasks.find(t => t.id === taskId);
-            if (!task) return false;
+            if (!task || task.repairSerials?.[slot]?.captured !== captured) return false;
             task.repairPhotos = { ...(task.repairPhotos || {}), [slot]: url };
             repairPhotoCache[repairPhotoDbKey(taskId, slot)] = url;
             saveState();
@@ -9846,9 +10187,10 @@ function repairPhotoSlots(task) {
                 for (const [slot] of repairPhotoSlots(task)) {
                     const value = (task.repairPhotos || {})[slot];
                     if (!value || (typeof value === 'string' && /^https:\/\//i.test(value))) continue;
-                    const saved = await loadRepairPhotoFromDb(task.id, slot).catch(() => null);
+                    const captured = task.repairSerials?.[slot]?.captured;
+                    const saved = await loadRepairPhotoFromDb(task.id, slot, captured).catch(() => null);
                     const dataUrl = saved || (typeof value === 'string' && value.startsWith('data:image/') ? value : null);
-                    if (dataUrl) await uploadRepairPhotoToCloud(task.id, slot, dataUrl);
+                    if (dataUrl) await uploadRepairPhotoToCloud(task.id, slot, dataUrl, captured);
                 }
             }
         } finally { repairPhotoSyncBusy = false; }
@@ -11205,8 +11547,7 @@ function repairPhotoSlots(task) {
         const field = isAssistant ? 'assistantTo' : 'assignedTo';
         const otherField = isAssistant ? 'assignedTo' : 'assistantTo';
         const byField = isAssistant ? 'assistantBy' : 'assignedBy';
-        const group = getAreaAssignGroup(task).filter(t => !isAssistant || !technicianOnly(t));
-        if (!group.includes(task)) return;
+        const group = getAreaAssignGroup(task);
         const many = group.length > 1;
 
         // Choosing "No assistant" just takes the assistant off the task (or off every task in the area).
