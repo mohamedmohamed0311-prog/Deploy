@@ -1465,3 +1465,139 @@ body:has(#view-admin-dashboard:not(.hidden)) #ambientBg::after {
     body:has(#view-admin-dashboard:not(.hidden)) #ambientBg::before,
     body:has(#view-admin-dashboard:not(.hidden)) #ambientBg::after, .area-count-num { animation: none; }
 }
+
+
+/* Keep live data steady during polling. Animate the view once on entry. */
+#quickNav { display: none; }
+#view-admin-dashboard .dash-hero h1, #homeBar h1 { background: none; color: white; animation: none; }
+#homeBar h1::after { display: none; }
+#appMain table tbody tr, #appMain .dash-counter, #appMain [class*="rounded-2xl"][class*="border"],
+#homeBar button, #homeBar button::after, #siteHeader .fa-snowflake { animation: none !important; }
+#appMain > section:not(.hidden) { animation: arrive .28s cubic-bezier(.2,.7,.25,1); }
+@keyframes arrive { from { opacity: .25; transform: translateY(7px); } }
+#homeGalleryTrack { touch-action: pan-y pinch-zoom; transition-timing-function: cubic-bezier(.25,.8,.25,1); }
+#homeGalleryBar { max-width: 88%; overflow-x: auto; gap: 0; padding: 2px 8px; background: #071c34ac; }
+#homeGalleryBar button { min-height: 34px; min-width: 30px; background: transparent; color: white; flex: none; }
+#homeGalleryBar .home-gallery-dot::before {
+    content: ""; display: block; width: 7px; height: 7px; background: #ffffff90; border-radius: 8px;
+    margin: auto; transition: width .24s ease, background .2s;
+}
+#homeGalleryBar .home-gallery-dot.bg-white::before { width: 22px; background: white; }
+@media (min-width: 768px) { #homeBar button:is(:first-child,:last-child) i { display: none; } }
+:focus-visible { outline: 3px solid #0ea5e9; outline-offset: 3px; }
+@media (max-width: 1023px) {
+    #mainNav { overscroll-behavior: contain; }
+    html[dir=rtl] #mainNav { left: auto; right: 0; direction: rtl; transform: translateX(105%); }
+    html[dir=rtl] .mobile-menu-open #mainNav { transform: none; }
+    #authNavBox span { display: none; }
+    #authNavBox button, #mobileMenuBtn, #langToggleBtn, #siteHeader button[onclick="toggleTheme()"] {
+        width: 42px; height: 42px; display: grid; place-items: center; padding: 0;
+    }
+    #langToggleLabel { display: none; }
+    #siteHeader > div, #siteHeader > div > div:last-child, #authNavBox > div { gap: 4px; }
+    #authNavBox > div > button { margin: 0; }
+    #adminDashSide { scroll-snap-type: x proximity; scrollbar-width: thin; }
+    #adminDashSide button { scroll-snap-align: start; padding-inline: .9rem; gap: .5rem; }
+}
+@media (max-width: 767px) {
+    :root { --dock: calc(64px + env(safe-area-inset-bottom, 0px)); }
+    #siteHeader > div { padding-inline: 10px; }
+    #appMain #homeBar { animation: none; }
+    #siteHeader .mobile-brand { gap: 6px; }
+    #siteHeader .mobile-brand span { font-size: 16px; }
+    #siteHeader .mobile-brand > div:first-child { width: 30px; height: 30px; border-radius: 10px; }
+    body:has(#quickNav:not([hidden])) { padding-bottom: var(--dock); }
+    #quickNav:not([hidden]) {
+        display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); position: fixed;
+        z-index: 39; inset: auto 0 0; height: var(--dock); padding: 4px 8px env(safe-area-inset-bottom,0px);
+        background: #fff; color: #475569; box-shadow: 0 -6px 24px #092c4d10; border-top: 1px solid #94a3b840;
+    }
+    .dark #quickNav:not([hidden]) { background: #0f172a; color: #cbd5e1; }
+    #quickNav button {
+        display: grid; align-content: center; justify-items: center; gap: 5px; border-radius: 15px;
+        font-size: 12px; line-height: 1.3; font-weight: 700; transition: background-color .2s, transform .15s;
+    }
+    #quickNav i { font-size: 18px; }
+    #quickNav [aria-current] { color: #0369a1; background: #e0f2fe; }
+    .dark #quickNav [aria-current] { color: #7dd3fc; background: #0c4a6e; }
+    #quickNav button:active, #homeBar button:active { transform: scale(.97); }
+    #contactBotNudge, body:has(#quickNav:not([hidden])) #contactBotBtn { display: none !important; }
+    body #contactBotPanel, body:has(#view-home:not(.hidden)) #contactBotPanel {
+        bottom: calc(var(--dock) + 8px); max-height: calc(100dvh - var(--dock) - 24px);
+        left: 8px; right: 8px; width: auto; max-width: none; overflow-y: auto; overscroll-behavior: contain;
+    }
+    #chatBotMessages { min-height: 100px; max-height: 44dvh; }
+    #chatBotInput, #csReplyInput { min-width: 0; }
+    #contactBotPanel button { min-height: 36px; min-width: 32px; }
+    #contactBotPanel > div:first-child { padding: .75rem; gap: .25rem; }
+    #contactBotPanel > div:first-child > div { gap: .375rem; }
+    #toastContainer { bottom: calc(var(--dock) + .75rem); }
+    #appMain { padding: 1rem .875rem; }
+    #appMain :is(section,.grid > *,.flex > div,form,select,input,textarea) { min-width: 0; }
+    #appMain :is(h1,h2,h3,p), #custDashOrdersTable { overflow-wrap: anywhere; }
+    #appMain :is(.p-6,.p-8) { padding: 1rem; }
+    #appMain h1 { font-size: 1.4rem !important; line-height: 1.3; }
+    #appMain :is(.text-xs,.text-sm) { font-size: .9rem !important; line-height: 1.45; }
+    #appMain :is(input,textarea,select), #view-admin-dashboard #dashPanel-tasks select, .fixed :is(input,textarea,select) {
+        font-size: 16px !important; max-width: 100%;
+    }
+    #appMain button:not(.home-gallery-dot), .fixed.inset-0 button { white-space: normal; min-height: 42px; }
+    .fixed.inset-0:not(.hidden):not(#mobileMenuOverlay) { padding: .625rem; }
+    .fixed.inset-0 > div:not(.absolute) { max-height: calc(100dvh - 1.5rem); overflow-y: auto; overscroll-behavior: contain; }
+    .fixed.inset-0 form .grid.grid-cols-2 { grid-template-columns: minmax(0,1fr); }
+    #view-home { background: #081d34; }
+    #homeHeroBleed { box-shadow: none; }
+    #homeGallerySection .home-hero-img { display: block; width: 100%; height: clamp(180px,58vw,360px); object-fit: cover; }
+    #homeGalleryBar { bottom: .65rem; }
+    #homeBar {
+        flex: 1; gap: 1.25rem; padding: clamp(20px,4svh,40px) clamp(18px,5vw,38px);
+        justify-content: center; background: radial-gradient(ellipse at top right,#0c4563,transparent 70%),#081d34;
+    }
+    #appMain #homeBar h1 { font-size: clamp(1.55rem,6.7vw,2rem) !important; letter-spacing: -.035em; text-align: start; text-wrap: balance; }
+    #homeBar h1 span:last-child { color: #67e8f9; background: none; animation: none; }
+    #homeBar > .grid { grid-template-columns: minmax(0,1fr); gap: .65rem; }
+    #homeBar .grid button {
+        display: flex; align-items: center; gap: .875rem; padding: .85rem 1rem; min-height: 56px;
+        font-size: 15px !important; text-transform: none; letter-spacing: 0; text-align: start;
+        background: #ffffff0e; color: white; border: 1px solid #ffffff30; border-radius: 16px;
+    }
+    #homeBar .grid button:first-child { background: #7dd3fc; color: #082f49; }
+    #homeBar .grid button i { display: inline-block; font-size: 19px; width: 24px; text-align: center; }
+    #homeBar .grid button::after {
+        content: ""; position: static; margin-inline-start: auto; width: 9px; height: 9px;
+        border: solid currentColor; border-width: 2px 2px 0 0; background: none; transform: rotate(45deg);
+    }
+    [dir=rtl] #homeBar .grid button::after { transform: rotate(-135deg); }
+    #adminTaskCounters { padding: .75rem; }
+    #adminTaskCounters .grid { grid-template-columns: repeat(2,minmax(0,1fr)); gap: .55rem; }
+    #adminTaskCounters .dash-counter { padding: .75rem !important; overflow-wrap: anywhere; }
+    #adminTaskCounters .dash-counter .uppercase { font-size: 13px !important; }
+    #adminTaskCounters .dash-counter span:is(.text-4xl,.text-3xl) { font-size: 1.85rem; }
+    #adminTaskSearchBar > div { padding: .8rem; }
+    #adminTaskSearchBar .relative { flex-basis: 100%; max-width: none; }
+    #adminTasksSection tbody tr { grid-template-columns: minmax(0,1fr); }
+    #adminTasksSection tbody tr > td { max-width: none; min-width: 0; }
+    #adminTasksSection tbody tr > td[data-label]::before { color: #0284c7; }
+    #view-customer-dashboard table:has(#custDashOrdersTable), #custDashOrdersTable { display: block; }
+    #view-customer-dashboard table:has(#custDashOrdersTable) thead { display: none; }
+    #custDashOrdersTable tr { display: block; padding: .8rem 1rem; }
+    #custDashOrdersTable td { display: block; padding: .45rem 0; white-space: normal; }
+    #custDashOrdersTable td[data-label] { display: grid; grid-template-columns: 30% minmax(0,1fr); gap: .5rem; text-align: start; }
+    #custDashOrdersTable td[data-label]::before { content: attr(data-label); font-weight: 700; color: #0284c7; }
+    #custDashOrdersTable td[data-label] > * { grid-column: 2; }
+    #ambientBg > *, #ambientBg::before, #ambientBg::after, .click-ripple { display: none; }
+}
+@media (max-width: 395px) {
+    #siteHeader .mobile-brand > div:first-child { display: none; }
+}
+@media (max-width: 345px) {
+    #siteHeader .mobile-brand span span { display: block; }
+    #siteHeader .mobile-brand span { line-height: 1.05; }
+}
+@media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after {
+        animation-duration: .01ms !important; animation-iteration-count: 1 !important;
+        transition-duration: .01ms !important; transition-delay: 0s !important; scroll-behavior: auto !important;
+    }
+    #appMain > section:not(.hidden) { animation: none; }
+}

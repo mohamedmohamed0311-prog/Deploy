@@ -13,11 +13,22 @@ const DATA_VERSION = '2026-09-27-v5';
     }
 })();
 
-// Reads this tab's own login session. (The old shared localStorage copy is deliberately ignored
-// and removed — it was the cause of one tab taking over another tab's account.)
-function loadSessionUser() {
-    try { localStorage.removeItem('ca_current_user'); } catch (e) { /* ignore */ }
-    try { return JSON.parse(sessionStorage.getItem('ca_current_user')) || null; } catch (e) { return null; }
+// A cached profile alone cannot establish a session.
+async function restoreSession() {
+    try {
+        localStorage.removeItem('ca_current_user');
+        const cached = JSON.parse(sessionStorage.getItem('ca_current_user'));
+        if (cached && supabaseClient) {
+            const { data, error } = await supabaseClient.auth.getUser();
+            const profile = state.users.find(u => u.id === cached.id);
+            if (!error && profile && data.user?.email === getSupabaseEmail(profile.username)) {
+                state.currentUser = profile;
+                sessionStorage.setItem('ca_current_user', JSON.stringify({ id: profile.id }));
+                return;
+            }
+        }
+    } catch { /* Stay signed out when verification fails. */ }
+    sessionStorage.removeItem('ca_current_user');
 }
 
 // ================= INITIAL DATABASE SEEDS =================
@@ -27,7 +38,9 @@ const SUPABASE_ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBh
 
 let supabaseClient = null;
 if (typeof supabase !== 'undefined' && supabase.createClient) {
-    supabaseClient = supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+    supabaseClient = supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
+        auth: { storage: sessionStorage, storageKey: 'ca_tab_auth', detectSessionInUrl: false }
+    });
 }
 
 // ================= CLOUD SYNC (Supabase table "app_state") =================
@@ -40,7 +53,7 @@ const CLOUD_SYNC_KEYS = [
     'ca_users', 'ca_products', 'ca_services', 'ca_orders', 'ca_tasks', 'ca_areas',
     'ca_about_videos', 'ca_revenue_reset_baseline', 'ca_contact', 'ca_policies',
     'ca_cs_chats', 'ca_cs_counter', 'ca_custom_jobs', 'ca_live_locations', 'ca_customer_folders',
-    'ca_maintenance_id', 'ca_import_ledger'
+    'ca_import_ledger'
 ];
 const CLOUD_POLL_MS = 5000;
 const CLOUD_MEDIA_LIMIT = 150 * 1024; // data: URLs bigger than this go to Supabase Storage
@@ -305,8 +318,7 @@ async function cloudPush(key) {
             delete cloud.deleted[key];
             // Keep this device identical to what is now in the cloud (merged items, uploaded media URLs).
             if (media.changed || toWrite !== local) {
-                const keepPasswords = key === 'ca_users' ? cloudParse(localStorage.getItem(key)) : null;
-                cloudWriteLocal(key, key === 'ca_users' ? cloudRestorePasswords(toWrite, keepPasswords) : toWrite);
+                cloudWriteLocal(key, key === 'ca_users' ? cloudStripSecrets(key, toWrite) : toWrite);
                 if (key === 'ca_live_locations') {
                     // Positions change every few seconds: only the Map is refreshed, not the whole page.
                     if (typeof refreshLiveMap === 'function') refreshLiveMap();
@@ -335,16 +347,6 @@ function cloudWriteLocal(key, value) {
     try { window.__rawSetItem(key, JSON.stringify(value)); } finally { cloud.applying = false; }
 }
 
-function cloudRestorePasswords(remoteUsers, localUsers) {
-    if (!Array.isArray(remoteUsers)) return remoteUsers;
-    const byId = new Map((localUsers || []).map(u => [u.id, u]));
-    const byName = new Map((localUsers || []).map(u => [String(u.username || '').toLowerCase(), u]));
-    return remoteUsers.map(u => {
-        const mine = byId.get(u.id) || byName.get(String(u.username || '').toLowerCase());
-        return mine && mine.password && !u.password ? { ...u, password: mine.password } : u;
-    });
-}
-
 // Copy what is now in localStorage into the live `state` object.
 function cloudApplyToState() {
     if (typeof state === 'undefined') return;
@@ -361,7 +363,7 @@ function cloudApplyToState() {
     state.revenueResetBaseline = Number(localStorage.getItem('ca_revenue_reset_baseline') || 0);
     if (state.currentUser && Array.isArray(state.users)) {
         const fresh = state.users.find(u => u.id === state.currentUser.id);
-        if (fresh) state.currentUser = { ...fresh, password: fresh.password || state.currentUser.password };
+        state.currentUser = fresh || null;
     }
 }
 
@@ -399,14 +401,14 @@ async function cloudPull(first) {
             let next = row.value;
             let needsPush = false;
 
-            if (row.key === 'ca_users') next = cloudRestorePasswords(next, local);
+            if (row.key === 'ca_users') next = cloudStripSecrets(row.key, next);
 
             // First time this device meets the cloud: keep items it already had locally (e.g. the admin's old data).
             if (neverSynced && local !== null && cloudIsIdArray(local) && cloudIsIdArray(row.value)) {
                 const localOnly = local.filter(i => !row.value.some(r => r.id === i.id));
                 const merged = localOnly.concat(row.value);
                 needsPush = localOnly.length > 0;
-                next = row.key === 'ca_users' ? cloudRestorePasswords(merged, local) : merged;
+                next = row.key === 'ca_users' ? cloudStripSecrets(row.key, merged) : merged;
             }
             cloud.versions[row.key] = row.version;
             if (JSON.stringify(next) !== JSON.stringify(local)) {
@@ -436,7 +438,6 @@ async function cloudInit() {
     cloud.ready = true;
     Object.keys(cloud.dirty).forEach(k => cloudQueuePush(k));
     cloud.dirty = {};
-    try { if (await runOneTimeMaintenance()) changed = true; } catch (e) { console.warn('[Maintenance] failed:', e); }
     if (changed) { cloudApplyToState(); cloudRerender(); }
 
     setInterval(async () => {
@@ -451,8 +452,7 @@ async function cloudInit() {
 }
 
 function startCloud() {
-    if (supabaseClient) { cloudInit(); return; }
-    runOneTimeMaintenance().then(c => { if (c) { cloudApplyToState(); cloudRerender(); } }).catch(() => { });
+    if (supabaseClient) cloudInit();
 }
 if (document.readyState === 'loading') {
     window.addEventListener('DOMContentLoaded', () => setTimeout(startCloud, 0));
@@ -460,39 +460,6 @@ if (document.readyState === 'loading') {
     setTimeout(startCloud, 0);
 }
 
-// ================= ONE-TIME MAINTENANCE =================
-// 1) Orders + every counter go back to 0 (customers, accounts and Customer Log folders are kept;
-//    Arabi / our customers are copied into the Customer Log first).
-// 2) Team (staff) accounts get the temporary password 123456 on this device's copy. The real login
-//    password lives in Supabase Auth and is set by supabase_password_setup.sql.
-const MAINTENANCE_ID = '2026-10-25-reset-1';
-const TEAM_TEMP_PASSWORD = '123456';
-
-async function runOneTimeMaintenance() {
-    let changed = false;
-    cloudApplyToState();
-
-    if (cloudParse(localStorage.getItem('ca_maintenance_id')) !== MAINTENANCE_ID) {
-        syncCustomerLogSources();
-        state.orders = [];
-        state.tasks = [];
-        state.revenueResetBaseline = 0;
-        localStorage.setItem('ca_cs_counter', '0');
-        saveState();
-        localStorage.setItem('ca_maintenance_id', JSON.stringify(MAINTENANCE_ID));
-        changed = true;
-    }
-
-    if (localStorage.getItem('ca_team_pw_id') !== MAINTENANCE_ID) {
-        const hashed = await hashPassword(TEAM_TEMP_PASSWORD);
-        state.users.forEach(u => { if (isStaffRole(u.role)) u.password = hashed; });
-        if (state.currentUser && isStaffRole(state.currentUser.role)) state.currentUser.password = hashed;
-        saveState();
-        localStorage.setItem('ca_team_pw_id', MAINTENANCE_ID);
-        changed = true;
-    }
-    return changed;
-}
 // ================= END CLOUD SYNC =================
 
 // Supabase only accepts plain-ASCII emails. Arabic (or other non-ASCII) usernames are turned into a
@@ -574,79 +541,6 @@ function loadAboutVideos() {
 const INITIAL_TASKS = [];
 
 const ADMIN_EMAIL = 'moayadahmed922@gmail.com';
-
-// ---------- Password hashing (SHA-256 + app pepper) ----------
-// NOTE: this is a fully client-side app with no backend/server, so passwords
-// can never be truly "secret" from someone who controls the browser (they can
-// always read localStorage / memory). What this DOES fix: passwords no longer
-// sit in the page source or localStorage as plain, human-readable text — they
-// are stored as a salted SHA-256 hash instead, so opening dev tools or the
-// source code no longer just hands someone a working password.
-//
-// This is a pure-JS SHA-256 (not the browser's Web Crypto API) on purpose:
-// crypto.subtle only works in a "secure context" (https:// or localhost), and
-// this app is opened over file:// / plain http in some setups — Web Crypto
-// would silently be undefined there and break every login/signup.
-const PASSWORD_PEPPER = 'CoolingArt::';
-function sha256Hex(message) {
-    function rightRotate(v, n) { return (v >>> n) | (v << (32 - n)); }
-    const K = [
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
-    ];
-    let H = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
-
-    const utf8 = unescape(encodeURIComponent(message));
-    const len = utf8.length;
-    const bitLen = len * 8;
-    let withOne = utf8 + String.fromCharCode(0x80);
-    while (withOne.length % 64 !== 56) withOne += String.fromCharCode(0);
-    for (let i = 7; i >= 0; i--) {
-        withOne += String.fromCharCode((i >= 4) ? 0 : (bitLen >>> (8 * i)) & 0xff);
-    }
-
-    const words = [];
-    for (let i = 0; i < withOne.length; i += 4) {
-        words.push(
-            (withOne.charCodeAt(i) << 24) |
-            (withOne.charCodeAt(i + 1) << 16) |
-            (withOne.charCodeAt(i + 2) << 8) |
-            (withOne.charCodeAt(i + 3))
-        );
-    }
-
-    for (let chunkStart = 0; chunkStart < words.length; chunkStart += 16) {
-        const w = new Array(64);
-        for (let i = 0; i < 16; i++) w[i] = words[chunkStart + i];
-        for (let i = 16; i < 64; i++) {
-            const s0 = rightRotate(w[i - 15], 7) ^ rightRotate(w[i - 15], 18) ^ (w[i - 15] >>> 3);
-            const s1 = rightRotate(w[i - 2], 17) ^ rightRotate(w[i - 2], 19) ^ (w[i - 2] >>> 10);
-            w[i] = (w[i - 16] + s0 + w[i - 7] + s1) | 0;
-        }
-        let [a, b, c, d, e, f, g, h] = H;
-        for (let i = 0; i < 64; i++) {
-            const S1 = rightRotate(e, 6) ^ rightRotate(e, 11) ^ rightRotate(e, 25);
-            const ch = (e & f) ^ (~e & g);
-            const temp1 = (h + S1 + ch + K[i] + w[i]) | 0;
-            const S0 = rightRotate(a, 2) ^ rightRotate(a, 13) ^ rightRotate(a, 22);
-            const maj = (a & b) ^ (a & c) ^ (b & c);
-            const temp2 = (S0 + maj) | 0;
-            h = g; g = f; f = e; e = (d + temp1) | 0;
-            d = c; c = b; b = a; a = (temp1 + temp2) | 0;
-        }
-        H = [H[0] + a | 0, H[1] + b | 0, H[2] + c | 0, H[3] + d | 0, H[4] + e | 0, H[5] + f | 0, H[6] + g | 0, H[7] + h | 0];
-    }
-    return H.map(x => (x >>> 0).toString(16).padStart(8, '0')).join('');
-}
-async function hashPassword(rawPassword) {
-    return sha256Hex(PASSWORD_PEPPER + rawPassword);
-}
 
 // Every ID / serial in the system (customers, orders, repair requests, tasks, chats...) starts with "AC".
 // The `prefix` argument is kept so older calls still work, but it no longer shows up in the ID.
@@ -814,13 +708,57 @@ function setFinishedSource(key) {
     renderAdminDashboard();
 }
 
+// Appliance is independent of job phase and the existing order/payment type.
+const APPLIANCES = {
+    ac: ['Air conditioner', 'تكييف'],
+    fridge: ['Fridge', 'ثلاجة'],
+    washer: ['Washer', 'غسالة'],
+    heater: ['Heater', 'سخان'],
+    freezer: ['Freezer', 'ديب فريزر'],
+    cooler: ['Water cooler', 'مبرد مياه']
+};
+
+function applianceOf(job) {
+    if (Object.hasOwn(APPLIANCES, job.appliance)) return job.appliance;
+    const product = String(job.productType || '').trim();
+    const type = String(product || job.servicesType || job.arabiServiceType || '').trim().toLowerCase().replace(/[-_]+/g, ' ');
+    if (/freezer|فريزر/.test(type)) return 'freezer';
+    if (/fridge|refrigerator|ثلاج|تلاج/.test(type)) return 'fridge';
+    if (/\bwasher\b|washing machine|غسال/.test(type)) return 'washer';
+    if (/heater|سخان/.test(type)) return 'heater';
+    if (/water\s*(cooler|cooling|dispenser)|مبرد\s*(ال)?مي|كولدير/.test(type)) return 'cooler';
+    return 'ac';
+}
+
+function applianceLabel(key) { return L(...APPLIANCES[key]); }
+function technicianOnly(task) { return applianceOf(task) !== 'ac'; }
+function applianceBadge(task) {
+    return isFixTask(task) ? `<span class="inline-block rounded-lg px-2 py-1 text-xs font-bold bg-teal-50 text-teal-800 dark:bg-teal-950 dark:text-teal-200">${applianceLabel(applianceOf(task))}</span>` : '';
+}
+
+function refreshApplianceFilter(id) {
+    const select = document.getElementById(id);
+    if (!select || select.dataset.lang === state.currentLang) return;
+    const previous = select.value;
+    select.setAttribute('aria-label', L('Appliance type', 'نوع الجهاز'));
+    select.innerHTML = `<option value="">${L('All appliances', 'كل الأجهزة')}</option>` +
+        Object.keys(APPLIANCES).map(k => `<option value="${k}">${applianceLabel(k)}</option>`).join('');
+    select.value = previous;
+    select.dataset.lang = state.currentLang;
+}
+
+function matchesTaskAppliance(task) {
+    const selected = document.getElementById('taskAppliance')?.value;
+    return !selected || applianceOf(task) === selected;
+}
+
 function getTasksForCounter(key) {
     const def = TASK_COUNTERS.find(d => d.key === key);
-    return def ? state.tasks.filter(t => t.status !== 'Done' && def.match(t)) : [];
+    return def ? state.tasks.filter(t => matchesTaskAppliance(t) && t.status !== 'Done' && def.match(t)) : [];
 }
 
 function getTaskCounts() {
-    const counts = { open: state.tasks.filter(t => t.status !== 'Done').length };
+    const counts = { open: state.tasks.filter(t => matchesTaskAppliance(t) && t.status !== 'Done').length };
     TASK_COUNTERS.forEach(d => { counts[d.key] = getTasksForCounter(d.key).length; });
     return counts;
 }
@@ -847,14 +785,14 @@ const normAreaCode = v => toAsciiDigits(String(v === undefined || v === null ? '
 
 function getAreaCodeJobs() {
     // one entry per order/job: root tasks (Arabi + sheet imports + repairs) and orders that have no task
-    const roots = state.tasks.filter(t => !t.parentTaskId);
+    const roots = state.tasks.filter(t => !t.parentTaskId && matchesTaskAppliance(t));
     const taskOrderIds = new Set(roots.map(t => t.orderId).filter(Boolean));
     const rows = roots.map(t => {
         const o = t.orderId ? state.orders.find(x => x.id === t.orderId) : null;
         return { code: t.areaCode || (o && o.areaCode) || '', done: t.status === 'Done' };
     });
     state.orders.forEach(o => {
-        if (!taskOrderIds.has(o.id) && o.areaCode) rows.push({ code: o.areaCode, done: /^(delivered|completed|approved)$/i.test(o.status || '') });
+        if (matchesTaskAppliance(o) && !taskOrderIds.has(o.id) && o.areaCode) rows.push({ code: o.areaCode, done: /^(delivered|completed|approved)$/i.test(o.status || '') });
     });
     return rows.filter(r => normAreaCode(r.code));
 }
@@ -880,7 +818,7 @@ function renderAreaCodeCard(big) {
 
 // ---- Technician workload: active tasks per technician/assistant, so the load can be balanced ----
 function getTechnicianWorkload() {
-    const active = state.tasks.filter(t => t.status !== 'Done');
+    const active = state.tasks.filter(t => matchesTaskAppliance(t) && t.status !== 'Done');
     const rows = state.users.filter(u => u.role === 'technician').map(u => {
         const mine = active.filter(t => isTaskAssignedTo(t, u.username));
         return {
@@ -944,7 +882,7 @@ function renderWorkloadTaskList(rows) {
     if (!row) return '';
     const canManage = !!state.currentUser && (isTopAdmin(state.currentUser.role) || state.currentUser.role === 'hr');
     const technicianUsers = state.users.filter(u => u.role === 'technician');
-    const tasks = state.tasks.filter(t => t.status !== 'Done' && isTaskAssignedTo(t, row.user.username))
+    const tasks = state.tasks.filter(t => matchesTaskAppliance(t) && t.status !== 'Done' && isTaskAssignedTo(t, row.user.username))
         .sort((a, b) => String(a.createdAt || a.createdDate || '').localeCompare(String(b.createdAt || b.createdDate || '')));
     const name = escapeHtml(row.user.name || row.user.username);
     return `
@@ -1020,7 +958,7 @@ function getTaskWaitingSince(task) {
 
 // A task counts as "not assigned" when nobody is on it, or the technician on it no longer exists.
 function isTaskUnassigned(task) {
-    return !(isValidAssignee(task.assignedTo) || isValidAssignee(task.assistantTo));
+    return !(isValidAssignee(task.assignedTo) || (!technicianOnly(task) && isValidAssignee(task.assistantTo)));
 }
 
 // A task can have a technician (assignedTo) and an assistant (assistantTo) working on it side by side.
@@ -1052,12 +990,12 @@ function getDelayState(task) {
 }
 
 function isTaskAssignedTo(task, username) {
-    return !!username && (task.assignedTo === username || task.assistantTo === username);
+    return !!username && (task.assignedTo === username || (!technicianOnly(task) && task.assistantTo === username));
 }
 
 // "@tech + @assistant" for display
 function formatTaskAssignees(task) {
-    return [task.assignedTo, task.assistantTo].filter(Boolean).map(u => '@' + u).join(' + ');
+    return [task.assignedTo, technicianOnly(task) ? null : task.assistantTo].filter(Boolean).map(u => '@' + u).join(' + ');
 }
 
 // Removes orders (and the tasks that belong to them). Used when a customer or order is deleted.
@@ -1551,17 +1489,13 @@ function notifyAdminAboutOrder(order) {
 // NOTE: Customer Services and Technician staff are NO LONGER hardcoded here. The head admin creates
 // those accounts from the admin dashboard ("Create Staff Account") so they are never
 // forced through the public customer signup form.
-// Passwords below are SHA-256(pepper + "123") — see hashPassword(). Default
-// password for every seed account is still "123", it just no longer appears
-// as plain text in the source.
-const DEFAULT_PW_HASH = 'e97e6017ebed84a81c9a631d9737bfe67e97f15f31dfd76b8c68e077cd30453c';
 const INITIAL_USERS = [
-    { id: 'USR-20260911000001', username: 'admin', password: DEFAULT_PW_HASH, role: 'head-admin', name: 'Eng. Ahmed', whatsapp: '+20 100 000 0000', contactPhone: '+20 100 000 0000', joinedDate: '2026-01-01' },
-    { id: 'USR-20260911000006', username: 'ahmed', password: DEFAULT_PW_HASH, role: 'customer', name: 'Ahmed Hassan', whatsapp: '+20 101 234 5678', contactPhone: '+20 101 234 5678', joinedDate: '2026-08-15' },
-    { id: 'USR-20260911000007', username: 'coco', password: DEFAULT_PW_HASH, role: 'customer', name: 'Coco', whatsapp: '+20 106 587 6092', contactPhone: '+20 106 587 6092', joinedDate: '2026-09-01' },
+    { id: 'USR-20260911000001', username: 'admin', role: 'head-admin', name: 'Eng. Ahmed', whatsapp: '+20 100 000 0000', contactPhone: '+20 100 000 0000', joinedDate: '2026-01-01' },
+    { id: 'USR-20260911000006', username: 'ahmed', role: 'customer', name: 'Ahmed Hassan', whatsapp: '+20 101 234 5678', contactPhone: '+20 101 234 5678', joinedDate: '2026-08-15' },
+    { id: 'USR-20260911000007', username: 'coco', role: 'customer', name: 'Coco', whatsapp: '+20 106 587 6092', contactPhone: '+20 106 587 6092', joinedDate: '2026-09-01' },
     // Without at least one 'hr' (Customer Services) account, the "Chat with CS" bot flow
     // has no one to round-robin-assign to and always reports "no agent available".
-    { id: 'USR-20260911000008', username: 'cs1', password: DEFAULT_PW_HASH, role: 'hr', name: 'Mona Samir', whatsapp: '+20 111 222 3344', contactPhone: '+20 111 222 3344', joinedDate: '2026-01-05' }
+    { id: 'USR-20260911000008', username: 'cs1', role: 'hr', name: 'Mona Samir', whatsapp: '+20 111 222 3344', contactPhone: '+20 111 222 3344', joinedDate: '2026-01-05' }
 ];
 
 const INITIAL_ORDERS = [
@@ -1613,9 +1547,9 @@ let state = {
     aboutVideos: loadAboutVideos(),
     customJobs: loadCustomJobs(),
     customerFolders: loadCustomerFolders(),
-    // The logged-in user is kept per browser TAB (sessionStorage), not in localStorage, so signing in
+    // The logged-in user is kept per browser TAB (sessionStorage), so signing in
     // as someone else in another tab can never switch the account of this tab on refresh.
-    currentUser: loadSessionUser(),
+    currentUser: null,
     authMode: 'login',
     currentLang: localStorage.getItem('ca_lang') || 'en',
     revenueResetBaseline: Number(localStorage.getItem('ca_revenue_reset_baseline') || 0)
@@ -1656,16 +1590,10 @@ state.users.forEach(u => {
 if (state.currentUser && state.currentUser.role === 'head-admin' && state.currentUser.name !== 'Eng. Ahmed') {
     state.currentUser.name = 'Eng. Ahmed';
 }
-// One-time migration: any account still storing a plain-text password (not a 64-char
-// hex SHA-256 hash) gets upgraded to a hash automatically, next time it's touched.
-const HEX64 = /^[a-f0-9]{64}$/;
-let needsPasswordMigration = state.users.some(u => u.password && !HEX64.test(u.password));
-if (needsPasswordMigration) {
-    Promise.all(state.users.map(async u => {
-        if (u.password && !HEX64.test(u.password)) {
-            u.password = await hashPassword(u.password);
-        }
-    })).then(() => saveState());
+// Retire legacy password hashes without scheduling a cloud write.
+if (state.users.some(u => 'password' in u)) {
+    state.users = cloudStripSecrets('ca_users', state.users);
+    cloudWriteLocal('ca_users', state.users);
 }
 
 // The Insurance page was removed — insurance is now a repair service, so make
@@ -1700,7 +1628,7 @@ function saveStateCore() {
     localStorage.setItem('ca_about_videos', JSON.stringify(state.aboutVideos || []));
     localStorage.setItem('ca_custom_jobs', JSON.stringify(state.customJobs || []));
     localStorage.setItem('ca_customer_folders', JSON.stringify(state.customerFolders || []));
-    try { sessionStorage.setItem('ca_current_user', JSON.stringify(state.currentUser)); } catch (e) { /* storage unavailable */ }
+    try { sessionStorage.setItem('ca_current_user', JSON.stringify(state.currentUser ? { id: state.currentUser.id } : null)); } catch (e) { /* storage unavailable */ }
     localStorage.setItem('ca_revenue_reset_baseline', String(state.revenueResetBaseline || 0));
 
     // Auto-sync orders to Supabase Database in the background
@@ -1872,6 +1800,7 @@ function makeArabiOrder(task) {
         areaCode: task.areaCode || '',
         arabiAddress: task.arabiAddress !== undefined ? task.arabiAddress : task.address || '',
         customerAddress: task.address || '', productType: task.productType || '',
+        appliance: applianceOf(task),
         officeNotes: task.officeNotes || '', callCenterNotes: task.callCenterNotes || task.notes || '',
         arabiServiceType: task.arabiServiceType || '', hasIssue: task.hasIssue || '',
         sapNumber: task.sapNumber || '', reportingEntity: task.reportingEntity || '',
@@ -3118,10 +3047,12 @@ function navigateTo(viewId, fromHistory = false) {
     }
 
     if (!fromHistory) {
-        window.scrollTo({ top: 0, behavior: 'smooth' });
+        window.scrollTo({ top: 0, behavior: calmMotion.matches ? 'instant' : 'smooth' });
     }
 
     if (viewId === 'home') { renderHomeGallery(); syncHomeGalleryFromCloud(); }
+    else stopHomeGalleryTimer();
+    refreshQuickNav(viewId);
     if (viewId === 'products') renderProducts();
     if (viewId === 'tech-fix') renderTechServices();
     if (viewId === 'admin-dashboard') renderAdminDashboard();
@@ -3281,9 +3212,21 @@ function toggleAuthMode(mode) {
     }
 }
 
+function authUnavailable() {
+    showToast(L('Unable to verify your account. Please try again online.', 'تعذر التحقق من حسابك. حاول مرة أخرى عند الاتصال بالإنترنت.'), 'error');
+}
+
+// Creating a customer or employee must never replace the administrator's session.
+function registrationClient() {
+    return supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
+        auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false, storageKey: 'ca_registration' }
+    });
+}
+
 async function handleAuthSubmit(e) {
     e.preventDefault();
     clearAuthErrors();
+    if (!supabaseClient) return authUnavailable();
     const username = document.getElementById('authUsername').value.trim();
     const password = document.getElementById('authPassword').value;
     const dummyEmail = getSupabaseEmail(username);
@@ -3352,20 +3295,15 @@ async function handleAuthSubmit(e) {
                         }
                     }
                 });
-                if (error) {
-                    console.warn('[Supabase Auth] SignUp notice/warning:', error.message);
-                } else {
-                    console.log('[Supabase Auth] Registered successfully with internal email:', dummyEmail);
-                }
-            } catch (sbErr) {
-                console.warn('[Supabase Auth] Exception during signup:', sbErr);
+                if (error || !data?.session || !data.user) return authUnavailable();
+            } catch {
+                return authUnavailable();
             }
         }
 
         const newUser = {
             id: createDateBasedId('USR'),
             username: username,
-            password: await hashPassword(password),
             role: 'customer',
             name: name || username,
             whatsapp: whatsapp,
@@ -3380,7 +3318,7 @@ async function handleAuthSubmit(e) {
     } else {
         let authenticatedUser = null;
 
-        // 1. Attempt Supabase login behind the scenes with username mapped to @acsite.local
+        // Sign in using the mapped address.
         if (supabaseClient) {
             try {
                 const { data, error } = await supabaseClient.auth.signInWithPassword({
@@ -3389,15 +3327,15 @@ async function handleAuthSubmit(e) {
                 });
 
                 if (!error && data?.user) {
-                    console.log('[Supabase Auth] Successfully logged in with internal email:', dummyEmail);
+                    if (data.user.email !== dummyEmail) return authUnavailable();
                     // Match with local state user record or create one if needed
                     authenticatedUser = state.users.find(u => u.username.toLowerCase() === username.toLowerCase());
                     if (!authenticatedUser) {
                         authenticatedUser = {
                             id: data.user.id || createDateBasedId('USR'),
                             username: username,
-                            role: data.user.user_metadata?.role || (username.toLowerCase() === 'admin' ? 'head-admin' : 'customer'),
-                            position: data.user.user_metadata?.position || null,
+                            role: 'customer',
+                            position: null,
                             name: data.user.user_metadata?.name || username,
                             whatsapp: data.user.user_metadata?.whatsapp || '',
                             contactPhone: data.user.user_metadata?.contactPhone || '',
@@ -3415,10 +3353,6 @@ async function handleAuthSubmit(e) {
                 showToast(state.currentLang === 'ar' ? 'حدث خطأ في الاتصال بالخادم.' : 'Server connection error.', 'error');
                 return;
             }
-        } else {
-            // Fallback only if Supabase SDK is not initialized
-            const hashedInput = await hashPassword(password);
-            authenticatedUser = state.users.find(u => u.username.toLowerCase() === username.toLowerCase() && u.password === hashedInput);
         }
 
         if (!authenticatedUser) {
@@ -3590,10 +3524,10 @@ function renderAuthBox() {
         const roleLabel = getPositionLabel(state.users.find(u => u.id === state.currentUser.id) || state.currentUser);
         box.innerHTML = `
             <div class="flex items-center space-x-2">
-                <button onclick="navigateTo('${isNavAdmin ? 'admin-dashboard' : 'customer-dashboard'}')" class="text-xs font-bold px-2.5 sm:px-3 h-9 sm:h-auto sm:py-2 rounded-xl bg-sky-50 dark:bg-slate-800 border border-sky-200 dark:border-slate-700 text-sky-600 dark:text-sky-400 hover:bg-sky-100 transition flex items-center gap-2 shadow-sm">
+                <button aria-label="${L('Account','الحساب')}" onclick="navigateTo('${isNavAdmin ? 'admin-dashboard' : 'customer-dashboard'}')" class="text-xs font-bold px-2.5 sm:px-3 h-9 sm:h-auto sm:py-2 rounded-xl bg-sky-50 dark:bg-slate-800 border border-sky-200 dark:border-slate-700 text-sky-600 dark:text-sky-400 hover:bg-sky-100 transition flex items-center gap-2 shadow-sm">
                     <i class="fa-solid ${isNavAdmin ? 'fa-user-shield text-amber-500' : (isTechnicianUser ? 'fa-user-gear text-sky-500' : 'fa-circle-user text-sky-500')} text-sm"></i>
-                    <span class="whitespace-nowrap hidden sm:inline">${displayName}</span>
-                    <span class="text-[9px] bg-slate-900 text-white font-extrabold px-1.5 py-0.5 rounded uppercase ml-1 hidden sm:inline">${roleLabel}</span>
+                    <span class="whitespace-nowrap hidden sm:inline">${escapeHtml(displayName)}</span>
+                    <span class="text-[9px] bg-slate-900 text-white font-extrabold px-1.5 py-0.5 rounded uppercase ml-1 hidden sm:inline">${escapeHtml(roleLabel)}</span>
                 </button>
                 <button onclick="openLogoutModal()" class="text-xs font-bold text-red-500 hover:text-red-600 px-2 py-1.5 rounded-lg hover:bg-red-50 dark:hover:bg-slate-800 transition" title="Logout">
                     <i class="fa-solid fa-right-from-bracket"></i>
@@ -3602,7 +3536,7 @@ function renderAuthBox() {
         `;
     } else {
         box.innerHTML = `
-            <button onclick="openAuthModal()" class="bg-sky-500 hover:bg-sky-600 text-white font-bold px-3 sm:px-4 h-9 sm:h-auto sm:py-2 rounded-xl text-xs uppercase tracking-wider transition shadow-md shadow-sky-500/20 flex items-center gap-2">
+            <button aria-label="${L('Sign in','تسجيل الدخول')}" onclick="openAuthModal()" class="bg-sky-500 hover:bg-sky-600 text-white font-bold px-3 sm:px-4 h-9 sm:h-auto sm:py-2 rounded-xl text-xs uppercase tracking-wider transition shadow-md shadow-sky-500/20 flex items-center gap-2">
                 <i class="fa-solid fa-user-plus"></i>
                 <span class="hidden sm:inline">${t('btn_login_signup', 'Login / Sign Up')}</span>
             </button>
@@ -3618,7 +3552,42 @@ function renderAuthBox() {
 // images are never repeated in the bar, just indicator dots).
 // Head admin / admin can add photos straight from their device and delete
 // the current one (stored as compressed base64 in 'ca_home_gallery').
-const GALLERY_SWEEP_MS = 4000;
+const GALLERY_SWEEP_MS = 6200;
+const calmMotion = matchMedia('(prefers-reduced-motion: reduce)');
+let galleryPaused = false;
+function updateGalleryMotion() {
+    const button = document.getElementById('galleryPlayback');
+    if (button) {
+        button.hidden = calmMotion.matches;
+        button.setAttribute('aria-label', galleryPaused ? L('Play slideshow','تشغيل الصور') : L('Pause slideshow','إيقاف الصور'));
+        button.innerHTML = galleryPaused ? '<i class="fa-solid fa-play"></i>' : '<i class="fa-solid fa-pause"></i>';
+    }
+    startHomeGalleryTimer();
+}
+calmMotion.addEventListener?.('change', updateGalleryMotion);
+document.addEventListener('visibilitychange', startHomeGalleryTimer);
+function bindGalleryGestures(box) {
+    let start;
+    box.ontouchstart = event => {
+        start = event.touches.length === 1 && !event.target.closest('button') ? event.touches[0] : null;
+        stopHomeGalleryTimer();
+    };
+    box.ontouchcancel = () => { start = null; startHomeGalleryTimer(); };
+    box.ontouchend = event => {
+        const point = event.changedTouches[0];
+        const count = loadHomeGallery().length;
+        if (start && point && count > 1) {
+            const dx = point.clientX - start.clientX;
+            if (Math.abs(dx) > Math.max(38, box.clientWidth * .1) && Math.abs(dx) > 1.6 * Math.abs(point.clientY - start.clientY)) {
+                if (dx < 0) stepHomeGallery();
+                else jumpHomeGallery((galleryIndex + count - 1) % count);
+            }
+        }
+        start = null;
+        startHomeGalleryTimer();
+    };
+}
+
 const GALLERY_MAX_DIMENSION = 1600;
 let galleryIndex = 0;
 let galleryTimer = null;
@@ -3719,6 +3688,7 @@ function renderHomeGallery() {
     ensureHomeGallerySection();
     const box = document.getElementById('homeGallerySection');
     if (!box) return;
+    if (gallerySnapTimeout) { clearTimeout(gallerySnapTimeout); gallerySnapTimeout = null; }
     const canEdit = canEditAbout();
     const images = loadHomeGallery();
     if (galleryIndex > images.length - 1) galleryIndex = 0;
@@ -3746,11 +3716,11 @@ function renderHomeGallery() {
     <div dir="ltr">
         <div class="relative group overflow-hidden">
             <div id="homeGalleryTrack" class="flex transition-transform duration-700 ease-in-out" style="transform: translateX(-${galleryIndex * 100}%);">
-                ${slides || (canEdit ? `<div class="w-full p-10 text-center text-xs text-slate-400">${L('No images yet — add one from the Admin account.', 'لا توجد صور بعد — أضفها من حساب المسؤول.')}</div>` : '')}${loopSlide}
+                ${slides || (canEdit ? `<div class="w-full p-10 text-center text-xs text-slate-400">${L('No images yet — add one from the Admin account.', 'لا توجد صور بعد — أضفها من حساب المسؤول.')}</div>` : '<div class="w-full shrink-0"><img class="home-hero-img w-full object-cover" src="images/1.jpeg" alt="Cooling Art AC service"></div>')}${loopSlide}
             </div>
             ${images.length > 1 ? `
             <button type="button" onclick="stepHomeGallery()" class="absolute right-3 top-1/2 -translate-y-1/2 w-10 h-10 rounded-full bg-black/50 hover:bg-sky-500 text-white flex items-center justify-center transition opacity-0 group-hover:opacity-100" title="${L('Next', 'التالي')}"><i class="fa-solid fa-chevron-right"></i></button>
-            <div id="homeGalleryBar" class="absolute bottom-4 sm:bottom-6 left-1/2 -translate-x-1/2 flex items-center gap-1.5 bg-black/35 backdrop-blur-sm rounded-full px-2.5 py-2">${dots}</div>
+            <div id="homeGalleryBar" class="absolute bottom-4 sm:bottom-6 left-1/2 -translate-x-1/2 flex items-center gap-1.5 bg-black/35 backdrop-blur-sm rounded-full px-2.5 py-2"><button type="button" id="galleryPlayback" onclick="galleryPaused = !galleryPaused; updateGalleryMotion()"></button>${dots}</div>
             ` : ''}
             ${canEdit ? `
             <div class="absolute top-3 right-3 flex items-center gap-2">
@@ -3762,12 +3732,13 @@ function renderHomeGallery() {
         </div>
     </div>`;
 
-    startHomeGalleryTimer();
+    bindGalleryGestures(box);
+    updateGalleryMotion();
 }
 
 function startHomeGalleryTimer() {
     stopHomeGalleryTimer();
-    if (loadHomeGallery().length < 2) return;
+    if (galleryPaused || calmMotion.matches || document.hidden || getCurrentViewId() !== 'home' || loadHomeGallery().length < 2) return;
     galleryTimer = setInterval(() => stepHomeGallery(true), GALLERY_SWEEP_MS);
 }
 function stopHomeGalleryTimer() {
@@ -3786,6 +3757,10 @@ function stepHomeGallery(fromTimer) {
     const images = loadHomeGallery();
     if (images.length < 2) return;
     if (gallerySnapTimeout) { clearTimeout(gallerySnapTimeout); gallerySnapTimeout = null; }
+    if (galleryIndex >= images.length) {
+        galleryIndex = 0;
+        applyHomeGalleryIndex(true);
+    }
     galleryIndex++;
     applyHomeGalleryIndex();
     if (galleryIndex >= images.length) {
@@ -3934,12 +3909,38 @@ function renderProducts() {
     }).join('');
 }
 
+let repairAppliance = 'ac';
+
+function selectRepairAppliance(key) {
+    repairAppliance = key;
+    renderTechServices();
+}
+
+function bookApplianceRepair() {
+    openOrderCheckout(applianceLabel(repairAppliance) + ' - ' + L('Repair', 'صيانة'), 0, 'Tech Fix Service', repairAppliance);
+}
+
 function renderTechServices() {
     renderAreasManager();
     renderCatalogForms();
     const canEdit = canManageAreas();
     const isAr = state.currentLang === 'ar';
     const grid = document.getElementById('techServicesGrid');
+    const picker = document.getElementById('repairAppliances');
+    picker.hidden = !!serviceFocusId;
+    picker.innerHTML = Object.keys(APPLIANCES).map(key => `
+        <button type="button" aria-pressed="${key === repairAppliance}" onclick="selectRepairAppliance('${key}')"
+            class="rounded-xl px-3 py-3 text-xs font-bold transition ${key === repairAppliance ? 'bg-sky-600 text-white' : 'bg-slate-100 dark:bg-slate-800 hover:text-sky-500'}">
+            ${applianceLabel(key)}
+        </button>`).join('');
+    if (!serviceFocusId && repairAppliance !== 'ac') {
+        grid.innerHTML = `<div class="col-span-full flex flex-wrap items-center justify-between gap-4 rounded-2xl p-5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+            <div><h3 class="font-bold">${applianceLabel(repairAppliance)}</h3>
+            <p class="text-sm mt-1 text-slate-500 dark:text-slate-400">${L('Book an on-site inspection. Pay the technician after the visit.', 'احجز زيارة للفحص وادفع للفني بعد الزيارة.')}</p></div>
+            <button type="button" onclick="bookApplianceRepair()" class="rounded-xl bg-sky-600 hover:bg-sky-700 px-5 py-3 text-white text-sm font-bold">${t('btn_book_repair', 'Book Repair')}</button>
+        </div>`;
+        return;
+    }
     const focused = serviceFocusId ? state.services.find(x => x.id === serviceFocusId) : null;
     const focusBanner = serviceFocusId ? `
         <div class="col-span-full flex flex-wrap items-center justify-between gap-3 bg-sky-50 dark:bg-slate-800 border border-sky-200 dark:border-slate-700 rounded-2xl px-5 py-3">
@@ -4371,7 +4372,7 @@ function clearCheckoutErrors() {
 
 let pendingCheckoutOrder = null;
 
-function openOrderCheckout(title, price, type) {
+function openOrderCheckout(title, price, type, appliance = 'ac') {
     if (!state.currentUser) {
         showToast(state.currentLang === 'ar' ? 'يرجى تسجيل الدخول أولاً!' : 'Please login to place an order!', 'error');
         openAuthModal();
@@ -4379,7 +4380,7 @@ function openOrderCheckout(title, price, type) {
     }
 
     const isRepair = type === 'Tech Fix Service';
-    pendingCheckoutOrder = { title, price, type, isRepair };
+    pendingCheckoutOrder = { title, price, type, isRepair, appliance };
 
     clearCheckoutErrors();
 
@@ -4410,7 +4411,7 @@ function openOrderCheckout(title, price, type) {
         // FOR REPAIRS: NO price, NO payment gateways, NO sender phone
         // ONLY Location + Unit to be checked
         if (titleBox) titleBox.innerText = t('complete_repair_title', 'Book Repair Inspection');
-        if (subtitleBox) subtitleBox.innerText = t('repair_checkout_subtitle', 'Select your location and the AC unit you would like checked by our technician.');
+        if (subtitleBox) subtitleBox.innerText = L('Select your location and describe the appliance to be checked.', 'اختر منطقتك واكتب بيانات الجهاز المطلوب فحصه.');
         if (amountBox) amountBox.classList.add('hidden');
         if (gatewaySection) gatewaySection.classList.add('hidden');
         if (instapayDetails) instapayDetails.classList.add('hidden');
@@ -4421,6 +4422,8 @@ function openOrderCheckout(title, price, type) {
         if (repairUnitSection) repairUnitSection.classList.remove('hidden');
         if (repairUnitInput) {
             repairUnitInput.setAttribute('required', 'required');
+            repairUnitInput.placeholder = appliance === 'ac' ? t('unit_to_check_placeholder', 'AC model')
+                : L('Brand, model and issue', 'الماركة والموديل والعطل');
             repairUnitInput.value = '';
         }
         if (submitBtn) submitBtn.innerText = t('btn_confirm_repair', 'Confirm Repair Booking');
@@ -4635,8 +4638,8 @@ function submitOrderCheckout(e) {
             const unitErrText = document.getElementById('orderRepairUnitErrorText');
             if (unitErr && unitErrText) {
                 unitErrText.innerText = state.currentLang === 'ar'
-                    ? 'يرجى إدخال بيانات أو نوع الوحدة المطلوب فحصها.'
-                    : 'Please specify the AC unit to be checked.';
+                ? 'يرجى تحديد الجهاز المطلوب فحصه.'
+                    : 'Please specify the appliance to be checked.';
                 unitErr.classList.remove('hidden');
             }
             if (unitInput) unitInput.focus();
@@ -4689,6 +4692,7 @@ function submitOrderCheckout(e) {
 
     const newOrder = {
         id: createDateBasedId(isRepair ? 'REP' : 'ORD'),
+        ...(isRepair ? { appliance: pendingCheckoutOrder.appliance, productType: APPLIANCES[pendingCheckoutOrder.appliance][0] } : {}),
         date: getLocalDateString(),
         userId: getCurrentUserId(),
         username: state.currentUser.username,
@@ -4756,6 +4760,7 @@ function createTaskFromOrder(order) {
         status: 'Open',
         orderId: order.id,
         orderType: order.type,
+        appliance: applianceOf(order),
         phase: isRepair ? 'repair' : 'unit',
         locationCoords: order.locationCoords || null
     };
@@ -4797,7 +4802,7 @@ function renderOrderTaskBadgeBase(orderId) {
     if (task.status === 'Done') {
         const at = task.completedAt || task.completedDate;
         const canReturn = state.currentUser && (isTopAdmin(state.currentUser.role) || state.currentUser.role === 'hr');
-        const technicianUsers = state.users.filter(u => isPlainTechnician(u) || u.username === task.assignedTo);
+        const technicianUsers = state.users.filter(u => isPlainTechnician(u) || (!technicianOnly(task) && u.username === task.assignedTo));
         // One control: pick which technician it goes back to (defaults to
         // whoever did it), then Return — replaces the old plain "Return to
         // technician" button, which could only send it back to the same person.
@@ -4852,7 +4857,8 @@ function returnTaskToTechnician(taskId, newAssignee) {
     const task = state.tasks.find(t => t.id === taskId);
     if (!task || task.status !== 'Done') return;
 
-    const validTech = newAssignee && state.users.some(u => u.username === newAssignee && u.role === 'technician');
+    const validTech = newAssignee && state.users.some(u => u.username === newAssignee && isPlainTechnician(u));
+    if (technicianOnly(task) && !validTech) return;
     if (validTech) { task.assignedTo = newAssignee; task.assignedBy = makeAssignerInfo(); }
 
     task.status = 'Open';
@@ -5525,12 +5531,12 @@ function renderCustomerDashboard() {
         } else {
             ordersTable.innerHTML = myOrders.map(o => `
                 <tr class="hover:bg-slate-50 dark:hover:bg-slate-800/40">
-                    <td class="p-4 text-slate-400 font-mono">${o.date}</td>
-                    <td class="p-4 font-bold text-sky-500">${acId(o.id)}</td>
-                    <td class="p-4 font-semibold">${o.itemTitle}</td>
-                    <td class="p-4 font-extrabold">${getOrderRevenue(o).toLocaleString()} EGP</td>
-                    <td class="p-4">${getStatusBadge(o.status)}${renderCustomerPaymentLine(o)}${renderCustomerStageLine(o)}</td>
-                    <td class="p-4">${renderCustomerFeedbackCell(o)}</td>
+                    <td data-label="${L('Date','التاريخ')}" class="p-4 text-slate-400 font-mono">${escapeHtml(o.date)}</td>
+                    <td data-label="${L('Order','الطلب')}" class="p-4 font-bold text-sky-500">${escapeHtml(acId(o.id))}</td>
+                    <td data-label="${L('Service','الخدمة')}" class="p-4 font-semibold">${escapeHtml(o.itemTitle)}</td>
+                    <td data-label="${L('Amount','المبلغ')}" class="p-4 font-extrabold">${getOrderRevenue(o).toLocaleString()} EGP</td>
+                    <td data-label="${L('Status','الحالة')}" class="p-4">${getStatusBadge(o.status)}${renderCustomerPaymentLine(o)}${renderCustomerStageLine(o)}</td>
+                    <td data-label="${L('Feedback','التقييم')}" class="p-4">${renderCustomerFeedbackCell(o)}</td>
                 </tr>
             `).join('');
         }
@@ -5760,7 +5766,7 @@ function buildTaskRow(task, technicianUsers, canManageTasks) {
     const loc = getTaskLocation(task);
     const waitingSince = getTaskWaitingSince(task);
     // Two lists: Assign Technician and Assign Assistant (both get the task).
-    const techOptions = technicianUsers.filter(u => isPlainTechnician(u) || u.username === task.assignedTo);
+    const techOptions = technicianUsers.filter(u => isPlainTechnician(u) || (!technicianOnly(task) && u.username === task.assignedTo));
     const assistantOptions = technicianUsers.filter(u => isAssistantUser(u) || u.username === task.assistantTo);
     const assignSelect = (kind, list, current, placeholder, warn) => `
         <select onchange="reassignTask('${task.id}', this.value, '${kind}')" style="text-align-last:center" class="block w-full text-center bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg px-2 py-1.5 text-xs ${warn}">
@@ -5773,7 +5779,7 @@ function buildTaskRow(task, technicianUsers, canManageTasks) {
     const assignedCell = (canManageTasks && task.status !== 'Done') ? `
         <div class="space-y-2 min-w-[190px]">
             <div>${roleLabel('fa-screwdriver-wrench', L('Technician', 'الفني'))}${assignSelect('technician', techOptions, task.assignedTo, L('Assign Technician', 'تعيين فني'), techWarn)}</div>
-            ${(task.assignedTo || task.assistantTo) ? `<div>${roleLabel('fa-user-group', L('Assistant', 'المساعد'))}${assignSelect('assistant', assistantOptions, task.assistantTo, L('Assign Assistant', 'تعيين مساعد'), '')}</div>` : ''}
+            ${!technicianOnly(task) && (task.assignedTo || task.assistantTo) ? `<div>${roleLabel('fa-user-group', L('Assistant', 'المساعد'))}${assignSelect('assistant', assistantOptions, task.assistantTo, L('Assign Assistant', 'تعيين مساعد'), '')}</div>` : ''}
         </div>
     ` : `<span class="font-bold">${formatTaskAssignees(task) || '—'}</span>`;
     const linkedOrder = task.orderId ? state.orders.find(o => o.id === task.orderId) : null;
@@ -5859,6 +5865,7 @@ function buildTaskRow(task, technicianUsers, canManageTasks) {
         <td class="p-4 max-w-[280px] text-center" data-label="${L('Job & Problem', 'المهمة والمشكلة')}">
             <div class="flex flex-col items-center gap-2">
                 <span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-sky-50 dark:bg-sky-950/40 border border-sky-100 dark:border-sky-900 text-[11px] font-extrabold text-sky-700 dark:text-sky-300"><i class="fa-solid ${PHASE_ICONS[phase] || 'fa-wrench'}"></i>${escapeHtml(getPhaseLabel(phase))}</span>
+                ${applianceBadge(task)}
                 <span dir="auto" class="block font-bold text-[13px] leading-snug text-slate-800 dark:text-slate-100" style="unicode-bidi:plaintext">${isolateLatin(escapeHtml(titleInfo.problem))}</span>
                 ${titleInfo.code ? `<span class="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-amber-50 dark:bg-amber-950/30 border border-amber-100 dark:border-amber-900 text-[10px] font-extrabold text-amber-700 dark:text-amber-400"><i class="fa-solid fa-barcode"></i>${L('Fault code', 'كود العطل')} <span dir="ltr" class="text-[11px]">${escapeHtml(titleInfo.code)}</span></span>` : ''}
                 <span class="flex flex-wrap items-center justify-center gap-1">${stateChip}${delayChip}</span>
@@ -6282,6 +6289,8 @@ function renderAdminDashboard() {
     state.tasks = JSON.parse(localStorage.getItem('ca_tasks')) || state.tasks;
 
     if (!state.currentUser || !isStaffRole(state.currentUser.role)) return;
+    refreshApplianceFilter('taskAppliance');
+    refreshApplianceFilter('orderAppliance');
 
     const isHeadAdmin = isTopAdmin(state.currentUser.role);
     const isRealHead = isTopAdmin(state.currentUser.role);
@@ -6400,7 +6409,8 @@ function renderAdminDashboard() {
     if (canSeeOrders) {
         // Only customers ever place orders — staff accounts (admin/Customer Services/
         // technician) shouldn't show up here at all, even under "All Users".
-        const customerOrders = getAllGlobalOrders();
+        const selectedAppliance = document.getElementById('orderAppliance')?.value;
+        const customerOrders = getAllGlobalOrders().filter(o => !selectedAppliance || applianceOf(o) === selectedAppliance);
 
         // Populates and preserves the User Filter Dropdown Selection
         const filterSelect = document.getElementById('adminOrderUserFilter');
@@ -6527,7 +6537,7 @@ function renderAdminDashboard() {
     const taskTable = document.getElementById('adminTasksTable');
     if (taskTable) {
         // Done tasks leave the board — they live on the customer's row in the Global Orders list.
-        const activeTasks = state.tasks.filter(task => task.status !== 'Done');
+        const activeTasks = state.tasks.filter(task => (!canManageTasks || matchesTaskAppliance(task)) && task.status !== 'Done');
         const visibleTasks = (canManageTasks ? activeTasks : activeTasks.filter(task => isTaskAssignedTo(task, state.currentUser.username) && getDelayState(task) !== 'delayed')).filter(taskMatches);
         if (visibleTasks.length === 0) {
             taskTable.innerHTML = `<tr><td colspan="4" class="text-center p-6 text-slate-400 font-bold">${canManageTasks && taskSearch.term ? L('No tasks match your search.', 'لا توجد مهام مطابقة للبحث.') : 'No active tasks.'}</td></tr>`;
@@ -6769,9 +6779,15 @@ function parseIntakeRows(matrix) {
 }
 
 // Same customer + same issue = same row, however it is typed (spaces, Arabic spellings, 0 in front of the number)
+// Preserve the original keys for AC sheets and distinguish otherwise identical jobs.
+function applianceKeySuffix(row) {
+    const key = applianceOf(row);
+    return key === 'ac' ? '' : '|' + key;
+}
+
 function intakeRowKey(r) {
     return r.orderId ? 'id:' + normalizeIntakeText(r.orderId)
-        : [r.name, intakePhoneDigits(r.phone), r.address, r.issue].map(normalizeIntakeText).join('|');
+        : [r.name, intakePhoneDigits(r.phone), r.address, r.issue].map(normalizeIntakeText).join('|') + applianceKeySuffix(r);
 }
 
 // Same phone (or, without a phone, same name + address) = same customer = same folder
@@ -6798,8 +6814,8 @@ function saveImportLedger(items) {
 // ---- One shared "already known" check for BOTH Excel imports (Arabi page + Customer Log) ----
 // A row is known only if it exists RIGHT NOW: on this page, in the dashboard tasks, or in orders.
 // A row that was deleted is NOT remembered, so it can be uploaded again.
-function importContentKey(name, address, issue) {
-    return [name, address, issue].map(normalizeIntakeText).join('|');
+function importContentKey(name, address, issue, row) {
+    return [name, address, issue].map(normalizeIntakeText).join('|') + applianceKeySuffix(row);
 }
 function buildKnownImportRows() {
     const ids = new Set();
@@ -6809,17 +6825,17 @@ function buildKnownImportRows() {
     state.tasks.forEach(t => {
         addId(t.id); addId(t.orderId); addId(t.arabiOrderId); addId(t.importedOrderId);
         if ((t.source === 'arabi' || t.source === 'sheet') && !t.parentTaskId) {
-            content.add(importContentKey(t.customerName, t.arabiAddress !== undefined ? t.arabiAddress : t.address, t.fix));
+            content.add(importContentKey(t.customerName, t.arabiAddress !== undefined ? t.arabiAddress : t.address, t.fix, t));
         }
     });
     return {
         isKnown(r) {
             if (r.orderId) return ids.has(normalizeIntakeText(r.orderId));
-            return content.has(importContentKey(r.name, r.address, r.fix || r.issue));
+            return content.has(importContentKey(r.name, r.address, r.fix || r.issue, r));
         },
         add(r) {
             if (r.orderId) ids.add(normalizeIntakeText(r.orderId));
-            else content.add(importContentKey(r.name, r.address, r.fix || r.issue));
+            else content.add(importContentKey(r.name, r.address, r.fix || r.issue, r));
         }
     };
 }
@@ -6942,6 +6958,7 @@ function importCustomerRows(rows, fileName) {
             status: 'Open',
             orderId: '',
             orderType: 'Tech Fix Service',
+            appliance: applianceOf(r),
             phase: 'repair',
             source: 'sheet',
             folderId: folder.id,
@@ -6997,7 +7014,7 @@ function openCustomerFolder(id) {
     if (folderDirectory) folderDirectory.open = true;
     setTimeout(() => {
         const el = document.getElementById('folder-' + id);
-        if (el) { el.scrollIntoView({ behavior: 'smooth', block: 'center' }); el.classList.add('bg-amber-50', 'dark:bg-amber-950/30'); setTimeout(() => el.classList.remove('bg-amber-50', 'dark:bg-amber-950/30'), 2500); }
+        if (el) { el.scrollIntoView({ behavior: calmMotion.matches ? 'instant' : 'smooth', block: 'center' }); el.classList.add('bg-amber-50', 'dark:bg-amber-950/30'); setTimeout(() => el.classList.remove('bg-amber-50', 'dark:bg-amber-950/30'), 2500); }
     }, 200);
 }
 
@@ -7424,7 +7441,7 @@ function insSelectCustomer(id) {
     insRenderAll();
     if (window.innerWidth < 1024) {
         const d = document.getElementById('insDetail');
-        if (d) d.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        if (d) d.scrollIntoView({ behavior: calmMotion.matches ? 'instant' : 'smooth', block: 'start' });
     }
 }
 // From a customer folder in the Customer Log
@@ -8474,7 +8491,7 @@ const ARABI_HEADERS = {
     building: /^(building\s*(number|no\.?|#)?|bldg|رقم\s*(العقار|العمارة|المبنى)|العمارة|المبنى)$/i,
     areaCode: /^(area\s*code|areacode|كود\s*(ال)?منطقة|رمز\s*(ال)?منطقة)$/i,
     address: /^(address|location|street|العنوان|عنوان|المنطقة)$/i,
-    productType: /^(product\s*type|product|نوع\s*(ال)?منتج|نوع\s*الجهاز)$/i,
+    productType: /^(appliance(?:\s*type)?|نوع\s*الجهاز|product\s*type|product|نوع\s*(ال)?منتج|نوع\s*الجهاز)$/i,
     fix: /^(customer\s*complain(t)?|customer\s*issue|complain(t)?|fix|repair|problem|issue|fault|service|شكوى\s*(ال)?عميل|الشكوى|العطل|عطل|المشكلة|مشكلة|الصيانة)$/i,
     date: /^(date|request\s*date|created\s*(at|date)|التاريخ|تاريخ\s*الطلب)$/i,
     officeNotes: /^(office\s*notes?|ملاحظات\s*المكتب|ملاحظات\s*الإدارة)$/i,
@@ -8537,9 +8554,9 @@ function parseArabiRows(matrix) {
 // but DIFFERENT IDs are separate jobs. Old 4-column sheets keep content dedupe.
 function arabiKey(r) {
     if (String(r.orderId || '').trim()) return 'id:' + normalizeIntakeText(r.orderId);
-    return 'legacy:' + [r.name, r.address, r.fix].map(normalizeIntakeText).join('|');
+    return 'legacy:' + [r.name, r.address, r.fix].map(normalizeIntakeText).join('|') + applianceKeySuffix(r);
 }
-const arabiTaskKey = t => arabiKey({ orderId: t.arabiOrderId, name: t.customerName, address: t.arabiAddress !== undefined ? t.arabiAddress : t.address, fix: t.fix });
+const arabiTaskKey = t => arabiKey({ appliance: applianceOf(t), orderId: t.arabiOrderId, name: t.customerName, address: t.arabiAddress !== undefined ? t.arabiAddress : t.address, fix: t.fix });
 
 // Removes copies of the same row that are still untouched (open + unassigned); keeps the one that has a phone.
 function dedupeArabiTasks() {
@@ -8607,7 +8624,7 @@ async function handleArabiFile(input) {
         let id = createDateBasedId('TSK');
         while (usedIds.has(id)) id = createDateBasedId('TSK');
         usedIds.add(id);
-        const assignedUser = state.users.find(u => u.role === 'technician' &&
+        const assignedUser = r.assigned && state.users.find(u => isPlainTechnician(u) &&
             (normalizeIntakeText(u.username) === normalizeIntakeText(r.assigned) ||
                 normalizeIntakeText(u.name) === normalizeIntakeText(r.assigned)));
         const joinedAddress = [r.building, r.address].filter(Boolean).join(' ').trim();
@@ -8618,6 +8635,7 @@ async function handleArabiFile(input) {
             createdBy: 'Arabi Sheet', createdDate: getLocalDateString(now), createdAt: now.toISOString(),
             unassignedSince: now.toISOString(), dueDate: '', priority: 'Normal', status: 'Open',
             orderId: '', orderType: 'Tech Fix Service', phase: 'repair', source: 'arabi',
+            appliance: applianceOf(r),
             customerName: r.name, phone: r.phone, address: joinedAddress, areaCode: r.areaCode || '', fix: r.fix,
             notes: r.callCenterNotes || '',
             arabiOrderId: r.orderId, arabiAddress: r.address, buildingNumber: r.building,
@@ -9506,16 +9524,25 @@ window.closeOrderDetailsModal = closeOrderDetailsModal;
     }
 
 
-    // ================= REPAIR PHOTOS (4 images the technician attaches once the money is in hand) =================
-    // Right after collecting payment — and before the job can be marked Done —
-    // the technician attaches 4 photos: a shot of the Compressor and of its
-    // Serial/Model plate, plus a shot of the Fan and of its Serial/Model plate.
+    // ================= REPAIR PHOTOS =================
+    // AC requires compressor and fan details. Other appliances use a single model and serial pair.
     const REPAIR_PHOTO_SLOTS = [
         ['compressorSerial', ['Compressor Serial', 'سيريال الكومبريسور']],
         ['compressorModel', ['Compressor Model', 'موديل الكومبريسور']],
         ['fanSerial', ['Fan Serial', 'سيريال المروحة']],
         ['fanModel', ['Fan Model', 'موديل المروحة']]
     ];
+
+const APPLIANCE_PHOTO_SLOTS = [
+    ['model', ['Model', 'الموديل']],
+    ['serial', ['Serial number', 'الرقم التسلسلي']]
+];
+
+function repairPhotoSlots(task) {
+    // Older completed imports may have been photographed with the original AC form.
+    if (!task.appliance && task.status === 'Done' && REPAIR_PHOTO_SLOTS.some(([k]) => task.repairPhotos?.[k])) return REPAIR_PHOTO_SLOTS;
+    return technicianOnly(task) ? APPLIANCE_PHOTO_SLOTS : REPAIR_PHOTO_SLOTS;
+}
 
     // Store compressed previews in the task's cloud-synced record so the admin
     // can see photos on another device even when Supabase Storage is unavailable.
@@ -9598,14 +9625,14 @@ window.closeOrderDetailsModal = closeOrderDetailsModal;
     // them inline. Used on the technician log and the admin/CS Task Board.
     function getRepairPhotoCount(task) {
         const photos = task.repairPhotos || {};
-        return REPAIR_PHOTO_SLOTS.filter(([key]) => typeof photos[key] === 'string' &&
+        return repairPhotoSlots(task).filter(([key]) => typeof photos[key] === 'string' &&
             (/^https:\/\//i.test(photos[key]) || photos[key].startsWith('data:image/'))).length;
     }
 
     function renderRepairPhotosIcon(task, compact) {
         if (task.orderType !== 'Tech Fix Service') return '';
         const count = getRepairPhotoCount(task);
-        const pending = REPAIR_PHOTO_SLOTS.filter(([slot]) => (task.repairPhotos || {})[slot] === true).length;
+        const pending = repairPhotoSlots(task).filter(([slot]) => (task.repairPhotos || {})[slot] === true).length;
         if (!count && !pending) return '';
         const photoLabel = count ? `${L('Photos', 'الصور')} (${count})` : L('Photos awaiting sync', 'صور بانتظار المزامنة');
         if (compact) {
@@ -9622,7 +9649,7 @@ window.closeOrderDetailsModal = closeOrderDetailsModal;
     }
 
     // Opens the shared photo viewer modal (defined in CoolingArt.html as
-    // #photoViewerModal) with the given task's 4 repair photo slots. Tapping a
+    // #photoViewerModal) with the given task's required repair photo slots. Tapping a
     // thumbnail zooms it in place (renderPhotoZoom) — no more opening the raw
     // data URL in a new tab, which some browsers just showed as a blank page.
     let photoViewerCurrentTaskId = null;
@@ -9643,8 +9670,8 @@ window.closeOrderDetailsModal = closeOrderDetailsModal;
         const body = document.getElementById('photoViewerBody');
         if (body) {
             body.innerHTML = `
-        <div class="grid grid-cols-2 sm:grid-cols-4 gap-3">
-            ${REPAIR_PHOTO_SLOTS.map(([key, lbl]) => photos[key] ? `
+        <div class="grid grid-cols-2 ${technicianOnly(task) ? '' : 'sm:grid-cols-4'} gap-3">
+            ${repairPhotoSlots(task).map(([key, lbl]) => photos[key] ? `
                 <div class="space-y-1">
                     <button type="button" onclick="renderPhotoZoom('${key}')" class="block w-full">
                         ${repairPhotoImgHtml(taskId, key, 'w-full h-32 object-cover rounded-xl border border-slate-200 dark:border-slate-700 hover:opacity-90 transition bg-slate-100 dark:bg-slate-800', photos[key])}
@@ -9664,7 +9691,7 @@ window.closeOrderDetailsModal = closeOrderDetailsModal;
         if (!task) return;
         const photos = task.repairPhotos || {};
         if (!photos[key]) return;
-        const lbl = (REPAIR_PHOTO_SLOTS.find(([k]) => k === key) || [null, ['', '']])[1];
+        const lbl = (repairPhotoSlots(task).find(([k]) => k === key) || [null, ['', '']])[1];
         const body = document.getElementById('photoViewerBody');
         if (body) {
             body.innerHTML = `
@@ -9685,7 +9712,7 @@ window.closeOrderDetailsModal = closeOrderDetailsModal;
         photoViewerCurrentTaskId = null;
     }
 
-    // The 4 upload slots shown WHILE the job is still In Progress — filled in
+    // The upload slots shown WHILE the job is still In Progress — filled in
     // right after the money is collected, and required before "Mark as Done"
     // will go through. Not shown for the withdraw/workshop phases, which are
     // in-between handoff steps that don't collect money or close out the repair.
@@ -9696,9 +9723,9 @@ window.closeOrderDetailsModal = closeOrderDetailsModal;
         const photos = task.repairPhotos || {};
         return `
     <div class="rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 p-3 space-y-2">
-        <span class="block text-[10px] font-extrabold uppercase text-slate-500"><i class="fa-solid fa-camera me-1"></i>${L('Add the 4 repair photos (required before Done)', 'أضف صور الصيانة الأربع (مطلوبة قبل الإنجاز)')}</span>
-        <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-[10px]">
-            ${REPAIR_PHOTO_SLOTS.map(([key, lbl]) => `
+        <span class="block text-[10px] font-extrabold uppercase text-slate-500"><i class="fa-solid fa-camera me-1"></i>${L(`Add ${repairPhotoSlots(task).length} repair photos before finishing`, `أضف ${repairPhotoSlots(task).length} صور قبل إنهاء المهمة`)}</span>
+        <div class="grid grid-cols-1 sm:grid-cols-2 ${technicianOnly(task) ? '' : 'lg:grid-cols-4'} gap-3 text-[10px]">
+            ${repairPhotoSlots(task).map(([key, lbl]) => `
                 <div class="space-y-1.5 p-2 bg-white dark:bg-slate-900 rounded-lg border border-slate-200 dark:border-slate-800 shadow-sm">
                     <span class="block font-bold text-slate-600 dark:text-slate-300 truncate">${escapeHtml(L(lbl[0], lbl[1]))}</span>
                     ${photos[key] ? repairPhotoImgHtml(task.id, key, 'w-full h-16 object-cover rounded-lg border border-emerald-300 dark:border-emerald-700 mb-1 bg-slate-100 dark:bg-slate-800', photos[key]) : ''}
@@ -9713,7 +9740,7 @@ window.closeOrderDetailsModal = closeOrderDetailsModal;
                     </div>
                 </div>`).join('')}
         </div>
-        ${REPAIR_PHOTO_SLOTS.some(([slot]) => (typeof photos[slot] === 'string' && photos[slot].startsWith('data:image/')) || photos[slot] === true)
+        ${repairPhotoSlots(task).some(([slot]) => (typeof photos[slot] === 'string' && photos[slot].startsWith('data:image/')) || photos[slot] === true)
             ? `<button type="button" onclick="syncPendingRepairPhotos()" class="text-xs font-bold text-sky-600 underline">${L('Retry cloud upload', 'إعادة محاولة رفع الصور')}</button>` : ''}
     </div>`;
     }
@@ -9725,7 +9752,8 @@ window.closeOrderDetailsModal = closeOrderDetailsModal;
         const file = input.files && input.files[0];
         if (!file) return;
         input.value = '';
-        if (!REPAIR_PHOTO_SLOTS.some(([slot]) => slot === key)) return;
+        const target = state.tasks.find(t => t.id === taskId);
+        if (!target || !repairPhotoSlots(target).some(([slot]) => slot === key)) return;
         try {
             const dataUrl = await readImageFileAsDataUrl(file, 1000, 0.80);
             repairPhotoCache[repairPhotoDbKey(taskId, key)] = dataUrl;
@@ -9815,7 +9843,7 @@ window.closeOrderDetailsModal = closeOrderDetailsModal;
         try {
             for (const task of state.tasks) {
                 if (!isTaskAssignedTo(task, state.currentUser.username)) continue;
-                for (const [slot] of REPAIR_PHOTO_SLOTS) {
+                for (const [slot] of repairPhotoSlots(task)) {
                     const value = (task.repairPhotos || {})[slot];
                     if (!value || (typeof value === 'string' && /^https:\/\//i.test(value))) continue;
                     const saved = await loadRepairPhotoFromDb(task.id, slot).catch(() => null);
@@ -9829,11 +9857,11 @@ window.closeOrderDetailsModal = closeOrderDetailsModal;
     setInterval(syncPendingRepairPhotos, 30000);
     window.addEventListener('online', syncPendingRepairPhotos);
 
-    // Collects the 4 repair photos already picked on the task (via
+    // Collects the required repair photos already picked on the task (via
     // previewRepairPhoto) and reports which ones, if any, are still missing.
     function getMissingRepairPhotoLabels(task) {
         const photos = task.repairPhotos || {};
-        return REPAIR_PHOTO_SLOTS.filter(([key]) => typeof photos[key] !== 'string' ||
+        return repairPhotoSlots(task).filter(([key]) => typeof photos[key] !== 'string' ||
             (!/^https:\/\//i.test(photos[key]) && !photos[key].startsWith('data:image/')))
             .map(([, lbl]) => L(lbl[0], lbl[1]));
     }
@@ -10022,6 +10050,7 @@ window.closeOrderDetailsModal = closeOrderDetailsModal;
                 <div class="min-w-0">
                     <span class="text-[10px] font-mono text-slate-400">${acId(task.id)}</span>
                     <h3 class="font-bold text-sm mt-0.5">${escapeHtml(task.title)}</h3>
+                ${applianceBadge(task)}
                 </div>
                 <span class="text-[10px] font-extrabold uppercase px-2.5 py-1 rounded-full shrink-0 ${badgeStyle}">${task.priority}</span>
             </div>
@@ -10228,6 +10257,7 @@ window.closeOrderDetailsModal = closeOrderDetailsModal;
                     <span class="text-[10px] font-mono text-slate-400">${acId(task.id)}</span>
                     ${!isDone ? `<span class="text-[10px] text-slate-400"> · <i class="fa-regular fa-clock"></i> ${formatElapsed(getTaskWaitingSince(task))}</span>` : ''}
                     <h3 class="font-bold text-sm mt-0.5 ${isDone ? 'line-through text-slate-400' : ''}">${escapeHtml(task.title)}</h3>
+                ${applianceBadge(task)}
                     ${phase !== 'unit' ? `<span class="inline-flex items-center mt-1 px-2 py-0.5 rounded-full text-[9px] font-extrabold bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300 uppercase">${escapeHtml(getPhaseLabel(phase))}</span>` : ''}
                 </div>
                 <span class="text-[10px] font-extrabold uppercase px-2.5 py-1 rounded-full shrink-0 ${badgeStyle}">${task.priority}</span>
@@ -10795,23 +10825,23 @@ window.closeOrderDetailsModal = closeOrderDetailsModal;
         }
 
         // Same registration as the public signup form
-        if (supabaseClient) {
+        if (!supabaseClient) return authUnavailable();
+        {
             try {
-                const { error } = await supabaseClient.auth.signUp({
+                const { data, error } = await registrationClient().auth.signUp({
                     email: getSupabaseEmail(username),
                     password: password,
                     options: { data: { username, name, whatsapp, contactPhone, role: 'customer' } }
                 });
-                if (error) console.warn('[Supabase Auth] Customer SignUp notice/warning:', error.message);
-            } catch (sbErr) {
-                console.warn('[Supabase Auth] Exception during customer signup:', sbErr);
+                if (error || !data?.user || data.user.identities?.length === 0) return authUnavailable();
+            } catch {
+                return authUnavailable();
             }
         }
 
         state.users.push({
             id: createDateBasedId('USR'),
             username,
-            password: await hashPassword(password),
             role: 'customer',
             name,
             whatsapp,
@@ -11044,8 +11074,9 @@ window.closeOrderDetailsModal = closeOrderDetailsModal;
             // Optional new password: the real login password is in Supabase Auth, so it is changed there first.
             const newPwEl = document.getElementById('staffNewPassword');
             const newPw = newPwEl ? newPwEl.value.trim() : '';
-            let newPwHash = null;
+
             if (newPw) {
+                if (!supabaseClient) return authUnavailable();
                 if (!/^[A-Za-z0-9_]{6,}$/.test(newPw)) {
                     showToast(t('fp_invalid_pw'), 'error');
                     return;
@@ -11068,13 +11099,8 @@ window.closeOrderDetailsModal = closeOrderDetailsModal;
                         return;
                     }
                 }
-                newPwHash = await hashPassword(newPw);
             }
             const oldRole = editingUser.role;
-            if (newPwHash) {
-                editingUser.password = newPwHash;
-                if (state.currentUser && state.currentUser.id === editingUser.id) state.currentUser.password = newPwHash;
-            }
             editingUser.name = name;
             editingUser.role = role;
             editingUser.position = position;
@@ -11097,10 +11123,11 @@ window.closeOrderDetailsModal = closeOrderDetailsModal;
         }
 
         // Register staff account in Supabase using internal mapped email
-        if (supabaseClient) {
+        if (!supabaseClient) return authUnavailable();
+        {
             try {
                 const dummyEmail = getSupabaseEmail(username);
-                const { data, error } = await supabaseClient.auth.signUp({
+                const { data, error } = await registrationClient().auth.signUp({
                     email: dummyEmail,
                     password: password,
                     options: {
@@ -11114,20 +11141,15 @@ window.closeOrderDetailsModal = closeOrderDetailsModal;
                         }
                     }
                 });
-                if (error) {
-                    console.warn('[Supabase Auth] Staff SignUp notice/warning:', error.message);
-                } else {
-                    console.log('[Supabase Auth] Staff registered successfully with internal email:', dummyEmail);
-                }
-            } catch (sbErr) {
-                console.warn('[Supabase Auth] Exception during staff signup:', sbErr);
+                if (error || !data?.user || data.user.identities?.length === 0) return authUnavailable();
+            } catch {
+                return authUnavailable();
             }
         }
 
         const newStaff = {
             id: createDateBasedId('USR'),
             username,
-            password: await hashPassword(password),
             role,
             position,
             category: category === 'executive' ? null : category,
@@ -11157,7 +11179,7 @@ window.closeOrderDetailsModal = closeOrderDetailsModal;
         };
         const key = areaOf(task);
         if (!key) return [task];
-        const group = state.tasks.filter(t => t.status !== 'Done' && areaOf(t) === key);
+        const group = state.tasks.filter(t => matchesTaskAppliance(t) && t.status !== 'Done' && areaOf(t) === key);
         return group.includes(task) ? group : [task].concat(group);
     }
 
@@ -11183,7 +11205,8 @@ window.closeOrderDetailsModal = closeOrderDetailsModal;
         const field = isAssistant ? 'assistantTo' : 'assignedTo';
         const otherField = isAssistant ? 'assignedTo' : 'assistantTo';
         const byField = isAssistant ? 'assistantBy' : 'assignedBy';
-        const group = getAreaAssignGroup(task);
+        const group = getAreaAssignGroup(task).filter(t => !isAssistant || !technicianOnly(t));
+        if (!group.includes(task)) return;
         const many = group.length > 1;
 
         // Choosing "No assistant" just takes the assistant off the task (or off every task in the area).
@@ -11202,7 +11225,7 @@ window.closeOrderDetailsModal = closeOrderDetailsModal;
             return;
         }
 
-        if (!isValidAssignee(newAssignee)) {
+        if (!state.users.some(u => u.username === newAssignee && (isAssistant ? isAssistantUser(u) : isPlainTechnician(u)))) {
             showToast('Please choose a valid technician to reassign to.', 'error');
             renderAdminDashboard();
             return;
@@ -11261,8 +11284,7 @@ window.closeOrderDetailsModal = closeOrderDetailsModal;
     window.updateTaskAreaCode = updateTaskAreaCode;
     
     // Marks the task Done. Repair jobs must have the "money received" amount
-    // (0 is fine) AND all 4 repair photos (Compressor + its Serial/Model,
-    // Fan + its Serial/Model) attached first; unit orders collect no money on
+    // (0 is fine) AND the required repair photos attached first; unit orders collect no money on
     // site and carry no repair photos, so they just finish.
     function markTaskDone(taskId) {
         const task = state.tasks.find(item => item.id === taskId);
@@ -11292,7 +11314,7 @@ window.closeOrderDetailsModal = closeOrderDetailsModal;
 
             const missing = getMissingRepairPhotoLabels(task);
             if (missing.length) {
-                showToast(L(`Please add all 4 repair photos first. Missing: ${missing.join(', ')}`, `يرجى إضافة صور الصيانة الأربع أولاً. الناقص: ${missing.join(', ')}`), 'error');
+                showToast(L(`Missing photos: ${missing.join(', ')}`, `الصور المطلوبة: ${missing.join('، ')}`), 'error');
                 return;
             }
 
@@ -11344,6 +11366,11 @@ window.closeOrderDetailsModal = closeOrderDetailsModal;
         if (!isTaskManager && !isTaskAssignedTo(task, state.currentUser.username)) {
             showToast('You can only update your own assigned tasks.', 'error');
             renderAdminDashboard();
+            return;
+        }
+
+        if (newStatus === 'Done' && task.orderType === 'Tech Fix Service' && getTaskPhase(task) !== 'withdraw' && getMissingRepairPhotoLabels(task).length) {
+            showToast(L('Attach the required photos first.', 'أضف الصور المطلوبة أولاً.'), 'error');
             return;
         }
 
@@ -11500,6 +11527,7 @@ window.closeOrderDetailsModal = closeOrderDetailsModal;
             status: 'Open',
             orderId: task.orderId,
             orderType: task.orderType,
+            appliance: applianceOf(task), productType: task.productType || '',
             phase: nextPhase,
             parentTaskId: task.id,
             locationCoords: task.locationCoords || null,
@@ -11569,7 +11597,7 @@ window.closeOrderDetailsModal = closeOrderDetailsModal;
 
     function getStatusBadge(status) {
         const STATUS_AR = { 'Completed': 'مكتمل', 'Active / Verified': 'نشط / موثق', 'Delivered': 'تم التسليم', 'In Progress': 'قيد التنفيذ', 'On The Way': 'في الطريق', 'Pending Dispatch': 'قيد الإرسال', 'Open': 'مفتوح', 'Done': 'منجز', 'Approved': 'تمت الموافقة', 'Pending': 'بانتظار الموافقة', 'Rejected': 'مرفوض' };
-        const label = (state.currentLang === 'ar' && STATUS_AR[status]) ? STATUS_AR[status] : status;
+        const label = escapeHtml((state.currentLang === 'ar' && STATUS_AR[status]) ? STATUS_AR[status] : status);
         if (status === 'Rejected') {
             return `<span class="bg-red-100 dark:bg-red-950 text-red-700 dark:text-red-400 text-[10px] font-bold px-2.5 py-0.5 rounded-full uppercase">${label}</span>`;
         }
@@ -11591,7 +11619,8 @@ window.closeOrderDetailsModal = closeOrderDetailsModal;
         if (type === 'error') bg = 'bg-red-600 text-white';
 
         toast.className = `p-4 rounded-2xl shadow-xl text-xs font-bold ${bg} flex items-start gap-3 transition duration-300 max-w-xs pointer-events-auto`;
-        toast.innerHTML = `<i class="fa-solid fa-snowflake mt-0.5 shrink-0"></i> <span>${msg}</span>`;
+        toast.innerHTML = `<i class="fa-solid fa-snowflake mt-0.5 shrink-0"></i> <span></span>`;
+        toast.querySelector('span').textContent = msg;
 
         container.appendChild(toast);
         setTimeout(() => toast.remove(), duration);
@@ -11675,6 +11704,7 @@ window.closeOrderDetailsModal = closeOrderDetailsModal;
         renderTechServices();
         renderPolicies();
         applyRoleBasedNav();
+        refreshQuickNav(getCurrentViewId());
         applySiteRename();
     }
 
@@ -11729,9 +11759,10 @@ window.closeOrderDetailsModal = closeOrderDetailsModal;
         navigateTo('home');
     }
 
-    function bootstrapCoolingArt() {
+    async function bootstrapCoolingArt() {
         if (window.__coolingArtBootstrapped) return;
         window.__coolingArtBootstrapped = true;
+        await restoreSession();
         setInterval(checkLateTasks, 10000);
         setInterval(checkTechNotifications, 10000);
         // Keeps Customer Services / Head Admin's "Customer Chats" list live so a new
@@ -11991,107 +12022,10 @@ window.closeOrderDetailsModal = closeOrderDetailsModal;
         renderAdminDashboard();
     }
 
-    // ================= FORGOT PASSWORD (sign in with registered phone number) =================
-    let fpVerifiedUserId = null;
-    let fpVerifiedPhone = '';
-    let fpBusy = false;
-
     function openForgotPasswordModal() {
-        fpVerifiedUserId = null;
-        const m = document.getElementById('forgotPasswordModal');
-        if (!m) return;
-        ['fpUsername', 'fpPhone', 'fpNewPassword'].forEach(id => {
-            const el = document.getElementById(id);
-            if (el) { el.value = ''; el.onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); handleForgotPassword(); } }; }
-        });
-        document.getElementById('fpPasswordBox').classList.add('hidden');
-        document.getElementById('fpError').classList.add('hidden');
-        const btn = document.getElementById('fpActionBtn');
-        btn.textContent = t('fp_send');
-        m.classList.remove('hidden');
-        setTimeout(() => document.getElementById('fpUsername').focus(), 50);
+        showToast(L('Contact support to verify your identity and recover your account.',
+            'تواصل مع الدعم للتحقق من هويتك واستعادة حسابك.'), 'info', 6000);
     }
-
-    function closeForgotPasswordModal() {
-        fpVerifiedUserId = null;
-        const m = document.getElementById('forgotPasswordModal');
-        if (m) m.classList.add('hidden');
-    }
-
-    function fpShowError(msg) {
-        const box = document.getElementById('fpError');
-        document.getElementById('fpErrorText').textContent = msg;
-        box.classList.remove('hidden');
-    }
-
-    async function handleForgotPassword() {
-        if (fpBusy) return;
-        document.getElementById('fpError').classList.add('hidden');
-
-        if (!fpVerifiedUserId) {
-            // Step 1 — verify the username against a registered phone number
-            const username = document.getElementById('fpUsername').value.trim();
-            const phoneDigits = document.getElementById('fpPhone').value.replace(/\D/g, '');
-            const user = state.users.find(u => u.username.toLowerCase() === username.toLowerCase());
-            const phoneMatches = user && [user.whatsapp, user.contactPhone].some(p => p && String(p).replace(/\D/g, '') === phoneDigits);
-            if (!phoneMatches) {
-                fpShowError(t('fp_not_found'));
-                return;
-            }
-            fpVerifiedUserId = user.id;
-            fpVerifiedPhone = phoneDigits;
-            document.getElementById('fpPasswordBox').classList.remove('hidden');
-            document.getElementById('fpActionBtn').textContent = t('fp_reset');
-            setTimeout(() => document.getElementById('fpNewPassword').focus(), 50);
-            return;
-        }
-
-        // Step 2 — set the new password and sign the user in
-        const pw = document.getElementById('fpNewPassword').value;
-        if (!/^[A-Za-z0-9_]{6,}$/.test(pw)) {
-            fpShowError(t('fp_invalid_pw'));
-            return;
-        }
-        const user = state.users.find(u => u.id === fpVerifiedUserId);
-        if (!user) { closeForgotPasswordModal(); return; }
-
-        fpBusy = true;
-        const btn = document.getElementById('fpActionBtn');
-        if (btn) btn.disabled = true;
-        try {
-            if (supabaseClient) {
-                // The password that logs people in lives in Supabase Auth. Changing only the local copy
-                // left the OLD password working, so the change has to be made there.
-                const { data: ok, error } = await supabaseClient.rpc('reset_password_by_phone', {
-                    p_username: user.username, p_phone: fpVerifiedPhone, p_new_password: pw
-                });
-                if (error) {
-                    const missing = error.code === 'PGRST202' || /could not find the function|does not exist/i.test(error.message || '');
-                    fpShowError(missing
-                        ? L('Password reset is not set up on the server yet. Run supabase_password_setup.sql once in the Supabase SQL editor.', 'إعادة تعيين كلمة السر غير مفعلة على الخادم بعد. شغّل ملف supabase_password_setup.sql مرة واحدة في Supabase.')
-                        : (/no_auth_account/.test(error.message || '') ? L('This account has no login on the server. Ask the admin to re-create it.', 'هذا الحساب غير مسجل على الخادم. اطلب من الأدمن إعادة إنشائه.') : (error.message || t('fp_not_found'))));
-                    return;
-                }
-                if (ok === false) { fpShowError(t('fp_not_found')); return; }
-                const { error: signErr } = await supabaseClient.auth.signInWithPassword({ email: getSupabaseEmail(user.username), password: pw });
-                if (signErr) { fpShowError(L('Password was changed but sign-in failed. Try signing in with the new password.', 'تم تغيير كلمة السر لكن تعذر تسجيل الدخول. جرّب الدخول بكلمة السر الجديدة.')); return; }
-            }
-            user.password = await hashPassword(pw);
-            state.currentUser = user;
-            saveState();
-            closeForgotPasswordModal();
-            closeAuthModal();
-            showToast(t('fp_success'), 'success');
-            renderApp();
-            navigateTo(isStaffRole(user.role) ? 'admin-dashboard' : 'home');
-        } catch (e) {
-            fpShowError(L('Server connection error.', 'حدث خطأ في الاتصال بالخادم.'));
-        } finally {
-            fpBusy = false;
-            if (btn) btn.disabled = false;
-        }
-    }
-
 
     // ================= CONTACT US BOT (homepage assistant) =================
     // Floating "Contact Us" assistant: greets the visitor, collects name + phone,
@@ -13486,13 +13420,26 @@ function botDismissNudge() {
 
 
 // ================= MOBILE LEFT SLIDE-IN MENU =================
+function refreshQuickNav(view) {
+    const dock = document.getElementById('quickNav');
+    if (!dock) return;
+    dock.hidden = !!state.currentUser && state.currentUser.role !== 'customer';
+    dock.querySelectorAll('button').forEach(button => {
+        button.querySelector('span').textContent = L(button.dataset.en, button.dataset.ar);
+        if (button.dataset.view === view) button.setAttribute('aria-current', 'page');
+        else button.removeAttribute('aria-current');
+    });
+}
 function openMobileMenu() {
     document.body.classList.add('mobile-menu-open');
+    document.querySelector('.mobile-drawer-head button')?.focus();
     const h = document.getElementById('siteHeader'); if (h) h.classList.add('menu-open');
     const b = document.getElementById('mobileMenuBtn'); if (b) b.setAttribute('aria-expanded', 'true');
 }
 function closeMobileMenu() {
+    if (!document.body.classList.contains('mobile-menu-open')) return;
     document.body.classList.remove('mobile-menu-open');
+    document.getElementById('mobileMenuBtn')?.focus({ preventScroll: true });
     const h = document.getElementById('siteHeader'); if (h) h.classList.remove('menu-open');
     const b = document.getElementById('mobileMenuBtn'); if (b) b.setAttribute('aria-expanded', 'false');
 }

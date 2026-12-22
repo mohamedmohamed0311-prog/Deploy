@@ -21,7 +21,7 @@
     <script src="https://cdn.jsdelivr.net/npm/@emailjs/browser@3/dist/email.min.js"></script>
     <!-- Supabase JS Client -->
     <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
-    <script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
+    <script src="https://cdn.sheetjs.com/xlsx-0.20.3/package/dist/xlsx.full.min.js"></script>
     <!-- Leaflet (Map page). The app already has its own global function L(), so Leaflet is moved to window.Leaflet. -->
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.css">
     <script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.js"></script>
@@ -53,7 +53,7 @@
             }
         }
     </script>
-    <link rel="stylesheet" href="css/style.css?v=ui6">
+    <link rel="stylesheet" href="css/style.css?v=mobile7">
 </head>
 
 <body
@@ -73,7 +73,7 @@
         <div class="max-w-7xl mx-auto px-3 sm:px-6 lg:px-8 h-14 lg:h-20 flex items-center justify-between gap-2 lg:gap-4" dir="ltr">
 
             <!-- Mobile menu button (opens the left slide-in menu) -->
-            <button id="mobileMenuBtn" type="button" onclick="toggleMobileMenu()" aria-label="Menu" aria-expanded="false"
+            <button id="mobileMenuBtn" type="button" onclick="toggleMobileMenu()" aria-label="Menu" aria-controls="mainNav" aria-expanded="false"
                 class="lg:hidden w-9 h-9 shrink-0 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 flex items-center justify-center hover:bg-sky-100 dark:hover:bg-slate-700 transition">
                 <i class="fa-solid fa-bars"></i>
             </button>
@@ -161,6 +161,13 @@
         </div>
     </header>
 
+    <nav id="quickNav" hidden aria-label="Quick links">
+        <button data-view="home" data-en="Home" data-ar="الرئيسية" onclick="goBrandHome()"><i class="fa-solid fa-house"></i><span></span></button>
+        <button data-view="products" data-en="AC units" data-ar="التكييفات" onclick="navigateTo('products')"><i class="fa-solid fa-wind"></i><span></span></button>
+        <button data-view="tech-fix" data-en="Repair" data-ar="الصيانة" onclick="navigateTo('tech-fix')"><i class="fa-solid fa-screwdriver-wrench"></i><span></span></button>
+        <button data-en="Chat" data-ar="المحادثة" onclick="toggleContactBot()"><i class="fa-solid fa-headset"></i><span></span></button>
+    </nav>
+
     <!-- MAIN APP VIEW PORT -->
     <main id="appMain" class="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-8 flex flex-col">
 
@@ -179,16 +186,14 @@
                 </h1>
                 <div class="grid grid-cols-3 md:flex gap-2 shrink-0">
                     <button onclick="navigateTo('products')"
-                        class="bg-sky-500 hover:bg-sky-600 text-white font-extrabold px-3 sm:px-4 py-2 rounded-xl text-[10px] sm:text-[11px] uppercase tracking-wide transition text-center justify-center inline-flex items-center gap-1.5 whitespace-nowrap"
-                        data-i18n="btn_explore_ac">Explore AC Units</button>
+                        class="bg-sky-500 hover:bg-sky-600 text-white font-extrabold px-3 sm:px-4 py-2 rounded-xl text-[10px] sm:text-[11px] uppercase tracking-wide transition text-center justify-center inline-flex items-center gap-1.5 whitespace-nowrap"><i class="fa-solid fa-wind"></i><span data-i18n="btn_explore_ac">Explore AC Units</span></button>
                     <button onclick="openInsuranceModal()"
                         class="bg-gradient-to-r from-cyan-500 to-sky-600 hover:from-cyan-600 hover:to-sky-700 text-white font-extrabold px-3 sm:px-4 py-2 rounded-xl text-[10px] sm:text-[11px] uppercase tracking-wide transition text-center justify-center inline-flex items-center gap-1.5 whitespace-nowrap">
                         <i class="fa-solid fa-shield-heart text-sky-200"></i><span
                             data-i18n="btn_insurance_plan">Insurance Plan</span>
                     </button>
                     <button onclick="navigateTo('tech-fix')"
-                        class="bg-slate-800 hover:bg-slate-700 text-sky-300 font-extrabold px-3 sm:px-4 py-2 rounded-xl border border-sky-500/30 text-[10px] sm:text-[11px] uppercase tracking-wide transition text-center justify-center inline-flex items-center gap-1.5 whitespace-nowrap"
-                        data-i18n="btn_book_fix">Book Technical Fix</button>
+                        class="bg-slate-800 hover:bg-slate-700 text-sky-300 font-extrabold px-3 sm:px-4 py-2 rounded-xl border border-sky-500/30 text-[10px] sm:text-[11px] uppercase tracking-wide transition text-center justify-center inline-flex items-center gap-1.5 whitespace-nowrap"><i class="fa-solid fa-screwdriver-wrench"></i><span data-i18n="btn_book_fix">Book Technical Fix</span></button>
                 </div>
                 <!-- tagline + description kept in the DOM (translations still apply) but hidden to keep the bar slim -->
                 <span class="hidden" data-i18n="hero_tagline">Egypt's #1 Climate Control Specialists</span>
@@ -248,6 +253,7 @@
                     emergency repairs by certified Cooling Art engineers</p>
             </div>
 
+            <div id="repairAppliances" class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2"></div>
             <div id="adminServiceFormBox"></div>
 
             <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6" id="techServicesGrid">
@@ -611,7 +617,8 @@
                     </div>
                     <div id="adminTaskSearchBar" class="hidden border-b border-slate-100 dark:border-slate-800">
                         <div class="flex flex-wrap items-center gap-3 px-5 py-3">
-                            <label id="adminTaskSearchLabel" for="adminTaskSearchBy" class="text-xs font-bold">Search by</label>
+                            <select id="taskAppliance" aria-label="Appliance type" onchange="renderAdminDashboard()" class="py-2 px-3 text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl focus:ring-2 focus:ring-sky-500"></select>
+                        <label id="adminTaskSearchLabel" for="adminTaskSearchBy" class="text-xs font-bold">Search by</label>
                             <select id="adminTaskSearchBy" onchange="renderAdminDashboard()"
                                 class="py-2 px-3 text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl focus:outline-none focus:ring-2 focus:ring-sky-500">
                                 <option value="name">Name</option>
@@ -713,6 +720,7 @@
                     <!-- USER FILTER -->
                     <div class="flex items-center gap-3 flex-wrap lg:flex-nowrap w-full lg:w-auto lg:flex-1 lg:justify-end">
                         <div id="finishedSourceTabs" class="flex items-center gap-2 shrink-0"></div>
+                        <select id="orderAppliance" aria-label="Appliance type" onchange="renderAdminDashboard()" class="py-2 px-3 text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl focus:ring-2 focus:ring-sky-500"></select>
                         <select id="adminOrderSearchBy" onchange="renderAdminDashboard()" title="Search by"
                             class="py-1.5 px-2.5 text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl focus:outline-none focus:ring-2 focus:ring-sky-500">
                             <option value="all">All</option>
@@ -1468,51 +1476,6 @@
         </div>
     </div>
 
-    <!-- FORGOT PASSWORD MODAL (sign in with registered phone number) -->
-    <div id="forgotPasswordModal"
-        class="fixed inset-0 bg-slate-900/70 backdrop-blur-sm z-50 hidden flex items-center justify-center p-4">
-        <div
-            class="bg-white dark:bg-slate-900 rounded-3xl border border-slate-200 dark:border-slate-800 max-w-sm w-full p-6 space-y-4 shadow-2xl">
-            <div class="flex justify-between items-center border-b border-slate-100 dark:border-slate-800 pb-3">
-                <h3 class="font-bold text-lg flex items-center gap-2"><i class="fa-solid fa-key text-sky-500"></i> <span
-                        data-i18n="fp_title">Reset Password</span></h3>
-                <button onclick="closeForgotPasswordModal()"
-                    class="text-slate-400 hover:text-slate-600 dark:hover:text-white"><i
-                        class="fa-solid fa-xmark text-lg"></i></button>
-            </div>
-            <p class="text-xs text-slate-500 dark:text-slate-400" data-i18n="fp_desc">Sign in with your registered
-                phone number to reset your password.</p>
-            <div class="space-y-3 text-xs">
-                <div>
-                    <label class="block font-bold text-slate-600 dark:text-slate-300 mb-1"
-                        data-i18n="label_username">Username</label>
-                    <input type="text" id="fpUsername" autocomplete="username"
-                        class="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl p-3 focus:outline-none focus:ring-2 focus:ring-sky-500">
-                </div>
-                <div>
-                    <label class="block font-bold text-slate-600 dark:text-slate-300 mb-1"
-                        data-i18n="fp_phone">Registered
-                        Phone Number</label>
-                    <input type="tel" id="fpPhone" maxlength="14" inputmode="numeric" placeholder="01xxxxxxxxx"
-                        dir="ltr"
-                        class="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl p-3 focus:outline-none focus:ring-2 focus:ring-sky-500">
-                </div>
-                <p id="fpError" class="hidden text-red-500 font-bold text-[11px]"><i
-                        class="fa-solid fa-circle-exclamation me-1"></i><span id="fpErrorText"></span></p>
-                <div id="fpPasswordBox" class="hidden">
-                    <label class="block font-bold text-slate-600 dark:text-slate-300 mb-1"
-                        data-i18n="fp_new_password">New Password</label>
-                    <input type="password" id="fpNewPassword" autocomplete="new-password"
-                        class="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl p-3 focus:outline-none focus:ring-2 focus:ring-sky-500">
-                </div>
-                <button id="fpActionBtn" onclick="handleForgotPassword()" data-i18n="fp_send"
-                    class="w-full bg-sky-500 hover:bg-sky-600 text-white font-bold py-3.5 rounded-xl text-xs uppercase tracking-wider transition">
-                    Verify &amp; Continue
-                </button>
-            </div>
-        </div>
-    </div>
-
     <!-- ORDER DETAILS MODAL (view full request/order details) -->
     <div id="orderDetailsModal"
         class="fixed inset-0 bg-slate-900/70 backdrop-blur-sm z-[60] hidden items-center justify-center p-4">
@@ -1562,6 +1525,6 @@
         style="display:none; width:0; height:0; border:0;"></iframe>
 
     <!-- APP ENGINE SCRIPT -->
-    <script src="js/script.js?v=ui4" defer></script>
+    <script src="js/script.js?v=appliances1" defer></script>
 </body>
 </html>

@@ -1,0 +1,4 @@
+/backend/supabase.txt
+.env
+.env.*
+!.env.example
