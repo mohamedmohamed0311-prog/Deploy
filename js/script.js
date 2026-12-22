@@ -786,15 +786,17 @@ function refreshApplianceFilter(id) {
     select.innerHTML = `<option value="">${L('All appliances', 'كل الأجهزة')}</option>` +
         availableAppliances().map(k => `<option value="${k}">${applianceLabel(k)}</option>`).join('');
     select.value = previous;
-    if (nonAcView() && select.options[0]) select.options[0].textContent = L('All non-AC appliances', 'كل الأجهزة عدا التكييف');
     select.dataset.lang = state.currentLang;
 }
 
-// The staff directory identifies this existing executive by name. Pin the
-// restriction on that profile when it is saved, including before a rename.
+// Match the staff login independently of the displayed name and position.
 function limitedExecutive(user) {
-    return !!user && (user.jobScope === 'non-ac' ||
-        (user.role === 'executive' && normalizeIntakeText(user.name).replace(/[\s\u200b-\u200f\u202a-\u202e]/g, '') === 'محمدهاشم'));
+    if (!user) return false;
+    if (user.jobScope === 'non-ac') return true;
+    const matches = name => normalizeIntakeText(String(name || '').normalize('NFKC'))
+        .replace(/[\s\p{Cf}]/gu, '') === 'محمدهاشم';
+    return (isStaffRole(user.role) && matches(user.username)) ||
+        (user.role === 'executive' && matches(user.name));
 }
 
 function nonAcView() {
@@ -6188,7 +6190,10 @@ function renderDashboardChrome(canManageTasks, isTechnician, isHeadAdmin) {
             stat('fa-circle-check', mine.filter(t => t.status === 'Done' && (t.completedDate || '') === today).length, L('Done today', 'منجزة اليوم'), 'customer-log');
     }
     const dateEl = document.getElementById('adminHeroDate');
-    if (dateEl) dateEl.textContent = new Date().toLocaleDateString(state.currentLang === 'ar' ? 'ar-EG' : 'en-US', { weekday: 'long', month: 'long', day: 'numeric' });
+    if (dateEl) dateEl.textContent = [
+        state.currentUser?.name || state.currentUser?.username,
+        new Date().toLocaleDateString(state.currentLang === 'ar' ? 'ar-EG' : 'en-US', { weekday: 'long', month: 'long', day: 'numeric' })
+    ].join(' · ');
     const head = (id, icon, en, ar, subEn, subAr) => {
         const el = document.getElementById(id);
         if (el) el.innerHTML = whoSectionTitle(icon, L(en, ar), L(subEn, subAr));
@@ -9872,6 +9877,24 @@ function plateCanvas(img, rect) {
     const ctx = canvas.getContext('2d');
     ctx.filter = 'grayscale(1) contrast(145%)';
     ctx.drawImage(img, x, y, w, h, 0, 0, canvas.width, canvas.height);
+    if (rect?.caption) {
+        // Stretch the narrow brightness range on shaded labels and leave
+        // a white margin around the characters for single-line recognition.
+        const pixels = ctx.getImageData(0, 0, canvas.width, canvas.height);
+        const data = pixels.data;
+        let low = 255, high = 0;
+        for (let i = 0; i < data.length; i += 4) {
+            low = Math.min(low, data[i]);
+            high = Math.max(high, data[i]);
+        }
+        if (high > low) for (let i = 0; i < data.length; i += 4)
+            data[i] = data[i+1] = data[i+2] = (data[i] - low) * 255 / (high - low);
+        canvas.width += 24;
+        canvas.height += 24;
+        ctx.fillStyle = '#fff';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.putImageData(pixels, 12, 12);
+    }
     return canvas.toDataURL('image/png');
 }
 
@@ -9933,7 +9956,7 @@ function plateRegions(img) {
     const band = findBarcodeBand(ctx.getImageData(0, 0, w, h).data, w, h);
     if (!band) return {};
     const bars = plateCanvas(img, band);
-    const caption = band.textHeight >= 10 ? plateCanvas(img, { ...band, y: band.below, h: band.textHeight }) : null;
+    const caption = band.textHeight >= 10 ? plateCanvas(img, { ...band, y: band.below, h: band.textHeight, caption: true }) : null;
     return { bars, caption };
 }
 
@@ -9980,13 +10003,13 @@ async function recognizePlate(image, slot, enhance = false) {
     } catch { /* Keep the full-image OCR path available. */ }
     const barcode = Promise.race([img ? barcodeFromPhoto(img, regions.bars).catch(() => '') : Promise.resolve(''),
         new Promise(resolve => setTimeout(() => resolve(''), 12000))]);
-    const [code, fields] = await Promise.all([barcode, recognizePlateText(image, slot, enhance, regions.caption)]);
+    const [code, fields] = await Promise.all([barcode, recognizePlateText(image, slot, enhance, regions.caption, img)]);
     if (!code) return fields;
     // A barcode can be a stock number. Require review before treating it as the serial.
     return { ...fields, barcode: code };
 }
 
-async function recognizePlateText(image, slot, enhance, caption) {
+async function recognizePlateText(image, slot, enhance, caption, img) {
     clearTimeout(ocrIdleTimer);
     let deadline;
     const work = async () => {
@@ -10010,24 +10033,38 @@ async function recognizePlateText(image, slot, enhance, caption) {
         if (expired) return '';
         let input = image;
         if (enhance) {
-            try { input = plateCanvas(await loadPlateImage(image)); } catch { /* Try the original. */ }
+            try { input = plateCanvas(img || await loadPlateImage(image)); } catch { /* Try the original. */ }
         }
         if (expired) return null;
         const result = await ocrWorker.recognize(input);
         const fields = plateFromText(result.data.text, slot);
-        if (caption && !fields.value && !expired) {
+        const readings = [result.data.text];
+        if (img && (!fields.model || !fields.value || caption) && !expired) {
+            const second = await ocrWorker.recognize(enhance ? image : plateCanvas(img));
+            readings.push(second.data.text);
+            const retry = plateFromText(second.data.text, slot);
+            if (retry.value && fields.value && retry.value.replace(/\s/g,'') !== fields.value.replace(/\s/g,'')) fields.conflict = true;
+            for (const key of ['model', 'value']) if (!fields[key] && retry[key]) fields[key] = retry[key];
+        }
+        if (caption && !expired) {
             const worker = ocrWorker;
             try {
                 await worker.setParameters({ tessedit_pageseg_mode: '7', tessedit_char_whitelist: 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789- ' });
                 const row = await worker.recognize(caption);
                 const text = row.data.text.trim();
                 const code = plateFromText(text, 'serial').value;
-                if (code && row.data.confidence >= 55) fields.value = code;
+                readings.push(text);
+                if (code && row.data.confidence >= 55) {
+                    if (!fields.value) fields.value = code;
+                    else if (fields.value.replace(/\s/g,'') !== code.replace(/\s/g,'')) fields.conflict = true;
+                }
             } catch { /* Preserve any model already read on the main plate. */ }
             finally {
                 if (!expired) await worker.setParameters({ tessedit_pageseg_mode: '11', tessedit_char_whitelist: '' });
             }
         }
+        if (fields.conflict) delete fields.value;
+        fields.raw = [...new Set(readings.map(t => t.trim()).filter(Boolean))].join('\n\n').slice(0, 1600);
         return fields;
     };
     let expired = false;
@@ -10062,6 +10099,7 @@ function plateSource(task, slot) {
 }
 
 const plateFailures = new Set();
+const plateReports = new Map();
 const viewerScans = new Map();
 
 function barcodeHint(task, slot, editable) {
@@ -10091,10 +10129,16 @@ function viewerReading(task, slot) {
             ${status ? `<small>${status}</small>` : ''}
         </div>`;
     }).join('');
+    const report = plateReports.get(key);
+    const latest = report && report.captured === (reading.captured || 0) ? report : null;
+    const hint = latest?.conflict ? L('Serial readings disagree. Check the photo.', 'قراءات السيريال مختلفة. راجع الصورة.') :
+        latest && (!reading.value || !reading.model) ? L('Enlarge and select one line of text.', 'كبّر الصورة وحدد سطرًا واحدًا فقط.') : '';
     const message = pending ? L('Awaiting upload','في انتظار رفع الصورة') : scanning ? L('Scanning photo…','جاري فحص الصورة…') :
-        plateFailures.has(key) ? L('Scan unavailable. Retry or enter manually.', 'تعذرت القراءة. أعد المحاولة أو أدخل البيانات يدوياً.') : '';
+        plateFailures.has(key) ? L('OCR failed to load or read the photo. Retry.', 'تعذّر تشغيل القارئ أو تحميل الصورة. أعد المحاولة.') : hint;
     return `<div data-serial-field="${escapeHtml(task.id+':'+slot)}" data-viewer="1" class="pv-readings">
         ${fields}${barcodeHint(task, slot, editable)}
+        ${latest?.raw ? `<details class="text-xs"><summary class="cursor-pointer">${L('OCR text','النص المقروء')}</summary>
+            <div dir="auto" class="whitespace-pre-wrap break-all max-h-32 overflow-auto select-text">${escapeHtml(latest.raw)}</div></details>` : ''}
         <div class="pv-tools" aria-live="polite">${message ? `<small>${message}</small>` : ''}
         ${editable && !scanning && !pending ? `<button type="button" onclick="scanPlate('${task.id}','${slot}',null,true)"><i class="fa-solid fa-expand"></i> ${L('Rescan','إعادة القراءة')}</button>` : ''}</div>
     </div>`;
@@ -10178,18 +10222,31 @@ function scanPlate(id, slot, image, enhance = false, onlyMissing = false) {
     const captured = task.repairSerials?.[slot]?.captured || 0;
     const original = plateSource(task, slot);
     plateFailures.delete(key);
+    plateReports.delete(key);
     plateScans.set(key, scan);
     refreshPlate(task, slot);
     ocrQueue = ocrQueue.catch(() => {}).then(async () => {
         if (plateScans.get(key) !== scan) return;
-        const values = await recognizePlate(source, slot, enhance);
+        // A shared preview can be just 480px. Prefer this capture's local original.
+        const full = !image && captured && source.startsWith('data:') ?
+            await loadRepairPhotoFromDb(id, slot, captured).catch(() => null) : null;
+        const values = await recognizePlate(full || source, slot, enhance).catch(() => null);
         if (plateScans.get(key) !== scan) return;
         plateScans.delete(key);
         const current = state.tasks.find(t => t.id === id);
         if (!current || !plateSource(current, slot)) return;
         const record = current.repairSerials?.[slot];
         const same = (record?.captured || 0) === captured;
-        if (values === null) plateFailures.add(key);
+        if (!same) { refreshPlate(current, slot); return; }
+        if (values === null) {
+            plateFailures.add(key);
+            viewerScans.delete(key);
+        } else {
+            plateReports.set(key, { captured, raw: values.raw, conflict: values.conflict });
+            if (plateReports.size > 40) plateReports.delete(plateReports.keys().next().value);
+            delete values.raw;
+            delete values.conflict;
+        }
         if (values && onlyMissing) {
             for (const field of plateFields) if (record?.[field.key]) delete values[field.key];
         }
@@ -10486,7 +10543,7 @@ function scanPlate(id, slot, image, enhance = false, onlyMissing = false) {
         const selection = Symbol();
         photoSelections.set(photoKey, selection);
         try {
-            const dataUrl = await readImageFileAsDataUrl(file, plateSlots.has(key) ? 1600 : 1000, plateSlots.has(key) ? 0.92 : 0.80);
+            const dataUrl = await readImageFileAsDataUrl(file, plateSlots.has(key) ? 2400 : 1000, plateSlots.has(key) ? 0.92 : 0.80);
             if (photoSelections.get(photoKey) !== selection) return;
             repairPhotoCache[repairPhotoDbKey(taskId, key)] = dataUrl;
             const captured = plateSlots.has(key) ? Math.max(Date.now(), (target.repairSerials?.[key]?.captured || 0) + 1) : undefined;
@@ -11690,7 +11747,11 @@ function scanPlate(id, slot, image, enhance = false, onlyMissing = false) {
                 const img = new Image();
                 img.onload = () => {
                     let w = img.width, h = img.height;
-                    if (w > maxDim) { h = Math.round(h * maxDim / w); w = maxDim; }
+                    if (Math.max(w,h) > maxDim) {
+                        const scale = maxDim / Math.max(w,h);
+                        w = Math.max(1, Math.round(w * scale));
+                        h = Math.max(1, Math.round(h * scale));
+                    }
                     const canvas = document.createElement('canvas');
                     canvas.width = w; canvas.height = h;
                     canvas.getContext('2d').drawImage(img, 0, 0, w, h);
