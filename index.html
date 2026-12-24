@@ -8,7 +8,10 @@
     <meta http-equiv="Cache-Control" content="no-store, no-cache, must-revalidate, max-age=0">
     <meta http-equiv="Pragma" content="no-cache">
     <meta http-equiv="Expires" content="0">
-    <title>Cooling Art - Premium AC Sales, Technical Fix & Insurance</title>
+    <title>Cooling Art</title>
+    <script>
+        if (sessionStorage.getItem('ca_current_user')) document.documentElement.classList.add('resuming');
+    </script>
     <!-- Tailwind CSS CDN -->
     <script src="https://cdn.tailwindcss.com"></script>
     <!-- FontAwesome Icons -->
@@ -20,7 +23,7 @@
     <!-- EmailJS SDK (for automated client-side emails) -->
     <script src="https://cdn.jsdelivr.net/npm/@emailjs/browser@3/dist/email.min.js"></script>
     <!-- Supabase JS Client -->
-    <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.57.4"></script>
     <script src="https://cdn.sheetjs.com/xlsx-0.20.3/package/dist/xlsx.full.min.js"></script>
     <!-- Leaflet (Map page). The app already has its own global function L(), so Leaflet is moved to window.Leaflet. -->
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.css">
@@ -53,7 +56,7 @@
             }
         }
     </script>
-    <link rel="stylesheet" href="css/style.css?v=viewer5">
+    <link rel="stylesheet" href="css/style.css?v=services1">
 </head>
 
 <body
@@ -170,6 +173,7 @@
 
     <!-- MAIN APP VIEW PORT -->
     <main id="appMain" class="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-8 flex flex-col">
+        <div id="serviceSwitcher" role="group" hidden></div>
 
         <!-- ================= PAGE 1: HOME PAGE ================= -->
         <section id="view-home" class="flex-1 flex flex-col">
@@ -1525,6 +1529,6 @@
         style="display:none; width:0; height:0; border:0;"></iframe>
 
     <!-- APP ENGINE SCRIPT -->
-    <script src="js/script.js?v=scope8" defer></script>
+    <script src="js/script.js?v=services1" defer></script>
 </body>
 </html>

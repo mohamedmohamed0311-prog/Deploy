@@ -1,37 +1,4 @@
-// ================= DATA VERSION (bump this to force localStorage reset) =================
-const DATA_VERSION = '2026-09-27-v5';
-
-(function checkDataVersion() {
-    const storedVersion = localStorage.getItem('ca_data_version');
-    if (storedVersion !== DATA_VERSION) {
-        // Clear all app-specific localStorage keys so fresh INITIAL_* data is used
-        ['ca_users', 'ca_products', 'ca_services', 'ca_orders', 'ca_tasks',
-            'ca_current_user', 'ca_revenue_reset_baseline'].forEach(key => localStorage.removeItem(key));
-        localStorage.setItem('ca_data_version', DATA_VERSION);
-        try { sessionStorage.removeItem('ca_current_user'); } catch (e) { /* ignore */ }
-        console.log(`[CoolingArt] Data version updated: ${storedVersion || 'none'} → ${DATA_VERSION}. LocalStorage reset.`);
-    }
-})();
-
-// A cached profile alone cannot establish a session.
-async function restoreSession() {
-    try {
-        localStorage.removeItem('ca_current_user');
-        const cached = JSON.parse(sessionStorage.getItem('ca_current_user'));
-        if (cached && supabaseClient) {
-            const { data, error } = await supabaseClient.auth.getUser();
-            const profile = state.users.find(u => u.id === cached.id);
-            if (!error && profile && data.user?.email === getSupabaseEmail(profile.username)) {
-                state.currentUser = profile;
-                sessionStorage.setItem('ca_current_user', JSON.stringify({ id: profile.id }));
-                return;
-            }
-        }
-    } catch { /* Stay signed out when verification fails. */ }
-    sessionStorage.removeItem('ca_current_user');
-}
-
-// ================= INITIAL DATABASE SEEDS =================
+// Supabase Auth sessions are tab-local. Operational records come from service-state.
 // ================= SUPABASE CLIENT CONFIGURATION =================
 const SUPABASE_URL = 'https://qbmejpfxtsxxyseejmkr.supabase.co';
 const SUPABASE_ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InFibWVqcGZ4dHN4eHlzZWVqbWtyIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTA1MTI1NTksImV4cCI6MjEwNjA4ODU1OX0.RsOzI0-N-W7EZVcbYrW_802R0JN1n7Om0OErKOEXCOc';
@@ -43,11 +10,7 @@ if (typeof supabase !== 'undefined' && supabase.createClient) {
     });
 }
 
-// ================= CLOUD SYNC (Supabase table "app_state") =================
-// Everything the admins add (products, services, areas, videos, policies, contact info,
-// tasks, orders, users...) is saved in Supabase so every visitor/device sees the same data.
-// localStorage stays only as a fast local cache. Run cooling_art_supabase_setup.sql once.
-const CLOUD_TABLE = 'app_state';
+// ================= SERVICE SYNC =================
 const CLOUD_BUCKET = 'site-media';
 const CLOUD_SYNC_KEYS = [
     'ca_users', 'ca_products', 'ca_services', 'ca_orders', 'ca_tasks', 'ca_areas',
@@ -58,54 +21,219 @@ const CLOUD_SYNC_KEYS = [
 const CLOUD_POLL_MS = 5000;
 const CLOUD_MEDIA_LIMIT = 150 * 1024; // data: URLs bigger than this go to Supabase Storage
 
+// Each tab holds exactly one server-authorized projection. Never seed from the old
+// shared cache, even on the first login or when the network is unavailable.
 const cloud = {
-    ready: false,
-    applying: false,
-    versions: {},           // key -> last version seen from the cloud
-    timers: {},             // key -> debounce timer
-    deleted: {},            // key -> Set of ids deleted locally, waiting to be pushed
-    pushing: {},            // key -> true while a push is running
-    dirty: {},              // key -> true if changed before the first pull finished
-    renderPending: false
+    ready:false, section:null, canSwitch:false, revision:null, base:new Map(),
+    values:new Map(), timer:null, request:null, renderPending:false
+};
+for (const key of [...CLOUD_SYNC_KEYS,'ca_cloud_versions','ca_current_user']) localStorage.removeItem(key);
+const appStorage = {
+    getItem(key) {
+        return CLOUD_SYNC_KEYS.includes(key) ? cloud.values.get(key) ?? null : localStorage.getItem(key);
+    },
+    setItem(key,raw) {
+        if (!CLOUD_SYNC_KEYS.includes(key)) return localStorage.setItem(key,raw);
+        if (!cloud.ready || !state.currentUser || !canSaveKey(key) || cloud.values.get(key) === raw) return;
+        cloud.values.set(key,raw);
+        clearTimeout(cloud.timer);
+        cloud.timer = setTimeout(() => syncService().catch(reportSyncError),450);
+    },
+    removeItem(key) { localStorage.removeItem(key); }
 };
 
-try { cloud.versions = JSON.parse(localStorage.getItem('ca_cloud_versions')) || {}; } catch (e) { cloud.versions = {}; }
-function cloudSaveVersions() {
-    try { window.__rawSetItem('ca_cloud_versions', JSON.stringify(cloud.versions)); } catch (e) { /* ignore */ }
+function canSaveKey(key) {
+    const role = state.currentUser?.role;
+    if (role === 'customer') return ['ca_orders','ca_tasks','ca_cs_chats'].includes(key);
+    if (role === 'technician') return ['ca_orders','ca_tasks','ca_live_locations'].includes(key);
+    if (role === 'hr') return ['ca_orders','ca_tasks','ca_cs_chats','ca_customer_folders','ca_import_ledger'].includes(key);
+    return isTopAdmin(role) && !(nonAcView() && ['ca_services','ca_products','ca_about_videos','ca_policies','ca_contact'].includes(key));
 }
 
-// Watch every write to a shared key and push it to Supabase.
-(function hookLocalStorage() {
-    const origSet = Storage.prototype.setItem;
-    window.__rawSetItem = (k, v) => origSet.call(localStorage, k, v);
-    Storage.prototype.setItem = function (key, value) {
-        if (this !== localStorage || !CLOUD_SYNC_KEYS.includes(key)) return origSet.apply(this, arguments);
-        const prev = localStorage.getItem(key);
-        origSet.apply(this, arguments);
-        if (cloud.applying) return;
-        if (prev === String(value) && cloud.versions[key]) return; // nothing changed
-        cloudTrackDeletes(key, prev, value);
-        cloudQueuePush(key);
-    };
-})();
+async function serviceRequest(body) {
+    const {data,error} = await supabaseClient.functions.invoke('service-state',{body:{...body,siteVersion:cloud.siteVersion}});
+    if (error) {
+        if ([401,403].includes(error.context?.status) && cloud.ready && state.currentUser) {
+            // A revoked or transferred account must lose the old DOM, too.
+            sessionStorage.removeItem('ca_service_section');
+            cloud.values.clear();
+            document.body.hidden = true;
+            location.reload();
+        }
+        throw error;
+    }
+    if (data?.data) await prepareMedia(data.data).catch(() => {});
+    return data;
+}
 
-function cloudParse(raw) { try { return JSON.parse(raw); } catch (e) { return null; } }
 function cloudIsIdArray(v) { return Array.isArray(v) && v.every(i => i && typeof i === 'object' && i.id); }
-
-function cloudTrackDeletes(key, prevRaw, newRaw) {
-    const prev = cloudParse(prevRaw), next = cloudParse(newRaw);
-    if (!cloudIsIdArray(prev) || !cloudIsIdArray(next)) return;
-    const nextIds = new Set(next.map(i => i.id));
-    prev.forEach(i => {
-        if (!nextIds.has(i.id)) (cloud.deleted[key] = cloud.deleted[key] || new Set()).add(i.id);
-    });
+function changesSince(base,values) {
+    const changes = {};
+    for (const [key,raw] of values) {
+        if (base.get(key) === raw) continue;
+        const before = JSON.parse(base.get(key) || '[]'), value = JSON.parse(raw);
+        if (cloudIsIdArray(value) && cloudIsIdArray(before)) {
+            const old = new Map(before.map(row => [row.id,JSON.stringify(row)]));
+            const ids = new Set(value.map(row => row.id));
+            const put = value.filter(row => old.get(row.id) !== JSON.stringify(row));
+            const remove = before.filter(row => !ids.has(row.id)).map(row => row.id);
+            if (put.length || remove.length) changes[key] = {put,remove};
+        } else changes[key] = {value};
+    }
+    return changes;
 }
 
-function cloudQueuePush(key) {
+function acceptSnapshot(snapshot,pending={}) {
+    const {data,profile,section,canSwitch,revision} = snapshot;
+    if (state.currentUser && (profile?.id !== state.currentUser.id || section !== cloud.section)) throw Error('Session changed');
+    if (profile && !data.ca_users.some(u => u.id === profile.id)) throw Error('Account unavailable');
+    if (snapshot.reuseSite) {
+        for (const key of ['ca_products','ca_services','ca_policies','ca_contact','ca_about_videos']) {
+            if (cloud.base.has(key)) data[key] = JSON.parse(cloud.base.get(key));
+        }
+    }
+    cloud.siteVersion = snapshot.siteVersion;
+    cloud.section = section || null;
+    cloud.canSwitch = canSwitch === true;
+    cloud.revision = revision;
+    cloud.base = new Map(Object.entries(data).map(([key,value]) => [key,JSON.stringify(value)]));
+    cloud.values = new Map(cloud.base);
+    state.currentUser = profile || null;
+    cloud.ready = true;
+    for (const [key,delta] of Object.entries(pending)) {
+        if (!canSaveKey(key)) continue;
+        const value = Object.hasOwn(delta,'value') ? delta.value :
+            cloudMergeById(data[key] || [],delta.put,new Set(delta.remove),key);
+        cloud.values.set(key,JSON.stringify(value));
+    }
+    cloudApplyToState();
+    if (profile) sessionStorage.setItem('ca_current_user',JSON.stringify({id:profile.id}));
+}
+
+function reportSyncError() {
+    showToast(L('Changes are waiting to sync. Please check your connection.',
+        'التغييرات في انتظار المزامنة. يرجى التحقق من الاتصال.'),'error');
+}
+
+async function syncService(poll=false) {
+    if (!cloud.ready || !state.currentUser) return;
+    if (cloud.request) {
+        await cloud.request;
+        if (poll) return;
+    }
+    if (cloud.request) return syncService(poll);
+    cloud.request = (async () => {
+        for (let attempt=0; attempt<5; attempt++) {
+            const sent = new Map(cloud.values);
+            const changes = changesSince(cloud.base,sent);
+            const writing = Object.keys(changes).length > 0;
+            if (!writing && !poll) return;
+            for (const key of ['ca_products','ca_services','ca_about_videos']) {
+                if (changes[key]) await cloudExternalizeMedia(changes[key]);
+            }
+            const snapshot = await serviceRequest({action:writing ? 'write' : 'read',
+                section:cloud.section,revision:cloud.revision,changes});
+            if (snapshot.unchanged) {
+                if (cloud.renderPending) cloudRerender();
+                return;
+            }
+            const pending = changesSince(snapshot.conflict ? cloud.base : sent,cloud.values);
+            const justLocations = Object.keys(snapshot.data).every(k => k === 'ca_live_locations' ||
+                JSON.stringify(snapshot.data[k]) === cloud.values.get(k));
+            acceptSnapshot(snapshot,pending);
+            if (!justLocations) cloudRerender();
+            else if (typeof refreshLiveMap === 'function') refreshLiveMap();
+            if (!Object.keys(pending).length) return;
+            poll = false;
+        }
+        throw Error('Concurrent updates');
+    })();
+    try { await cloud.request; } finally { cloud.request = null; }
+}
+
+async function restoreSession() {
     if (!supabaseClient) return;
-    if (!cloud.ready) { cloud.dirty[key] = true; return; }
-    clearTimeout(cloud.timers[key]);
-    cloud.timers[key] = setTimeout(() => { delete cloud.timers[key]; cloudPush(key); }, 600);
+    try {
+        const cached = JSON.parse(sessionStorage.getItem('ca_current_user'));
+        if (cached?.id) {
+            const choice = JSON.parse(sessionStorage.getItem('ca_service_section'));
+            const section = choice?.id === cached.id ? choice.section : null;
+            let snapshot;
+            try { snapshot = await serviceRequest({action:'read',section}); }
+            catch (error) {
+                if (!section || error.context?.status !== 403) throw error;
+                sessionStorage.removeItem('ca_service_section');
+                snapshot = await serviceRequest({action:'read'});
+            }
+            if (snapshot.profile?.id !== cached.id) throw Error('Session changed');
+            acceptSnapshot(snapshot);
+        } else acceptSnapshot(await serviceRequest({action:'public'}));
+    } catch {
+        sessionStorage.removeItem('ca_service_section');
+        authUnavailable();
+    }
+}
+
+async function beginSession() {
+    const snapshot = await serviceRequest({action:'read'});
+    if (!snapshot.profile) throw Error('Account unavailable');
+    sessionStorage.removeItem('ca_service_section');
+    acceptSnapshot(snapshot);
+    return state.currentUser;
+}
+
+const pollService = () => { if (!document.hidden) syncService(true).catch(() => {}); };
+setInterval(pollService,CLOUD_POLL_MS);
+document.addEventListener('visibilitychange',pollService);
+window.addEventListener('beforeunload',e => {
+    if (!Object.keys(changesSince(cloud.base,cloud.values)).length) return;
+    e.preventDefault();
+    e.returnValue = '';
+});
+
+function renderServiceSwitcher() {
+    const box = document.getElementById('serviceSwitcher');
+    box.replaceChildren();
+    box.hidden = !cloud.canSwitch;
+    if (!cloud.canSwitch) return;
+    box.setAttribute('aria-label',L('Service section','قسم الصيانة'));
+    for (const [key,title,icon] of [['ac',L('Air conditioning','التكييفات'),'fa-snowflake'],
+        ['other',L('Other appliances','الأجهزة الأخرى'),'fa-plug']]) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.setAttribute('aria-pressed',String(key === cloud.section));
+        btn.innerHTML = '<i aria-hidden="true" class="fa-solid ' + icon + '"></i>' + title;
+        btn.onclick = () => switchService(key);
+        box.appendChild(btn);
+    }
+}
+
+async function switchService(section) {
+    if (!cloud.canSwitch || section === cloud.section || !['ac','other'].includes(section)) return;
+    try {
+        document.body.inert = true;
+        await syncService();
+        sessionStorage.setItem('ca_service_section',JSON.stringify({id:state.currentUser.id,section}));
+        // Rebuild maps, photo viewers, filters, notifications and modal state
+        // from a clean document. A late response cannot enter the next workspace.
+        location.reload();
+    } catch { document.body.inert = false; reportSyncError(); }
+}
+
+async function moveWorker(id) {
+    const worker = state.users.find(u => u.id === id && u.role === 'technician');
+    if (!cloud.canSwitch || !worker) return;
+    const to = nonAcView() ? L('Air conditioning','التكييفات') : L('Other appliances','الأجهزة الأخرى');
+    if (!confirm(L('Move ' + worker.name + ' to ' + to + '? Open assignments will be released. Completed jobs stay here.',
+        'نقل ' + worker.name + ' إلى ' + to + '؟ ستُلغى تكليفاته المفتوحة وتبقى المهام المنجزة هنا.'))) return;
+    try {
+        document.body.inert = true;
+        await syncService();
+        const result = await serviceRequest({action:'move',id,section:cloud.section,revision:cloud.revision});
+        acceptSnapshot(result);
+        if (result.conflict) showToast(L('Team changed. Please retry.','تم تعديل الفريق. حاول مرة أخرى.'),'info');
+        cloudRerender();
+    } catch { reportSyncError(); } finally { document.body.inert = false; }
 }
 
 function mergeCsChat(a, b) {
@@ -225,14 +353,6 @@ function cloudMergeById(remote, local, deletedSet, key) {
     return withoutClearedArabi(key, merged);
 }
 
-// Passwords never leave the device (login is handled by Supabase Auth).
-function cloudStripSecrets(key, value) {
-    if (key === 'ca_users' && Array.isArray(value)) {
-        return value.map(u => { const { password, ...rest } = u; return rest; });
-    }
-    return value;
-}
-
 // Moves big base64 images/videos into Supabase Storage and swaps them for a public URL.
 async function cloudExternalizeMedia(value, minLength = CLOUD_MEDIA_LIMIT) {
     let changed = false;
@@ -243,7 +363,7 @@ async function cloudExternalizeMedia(value, minLength = CLOUD_MEDIA_LIMIT) {
                     const blob = await (await fetch(node)).blob();
                     const ext = (blob.type.split('/')[1] || 'bin').split(';')[0].replace('quicktime', 'mov');
                     const path = `uploads/${Date.now()}-${Math.random().toString(36).slice(2, 8)}.${ext}`;
-                    const { error } = await supabaseClient.storage.from(CLOUD_BUCKET).upload(path, blob, { contentType: blob.type, upsert: true });
+                    const { error } = await supabaseClient.storage.from(CLOUD_BUCKET).upload(path, blob, { contentType: blob.type, upsert: false });
                     if (error) { console.warn('[Cloud] media upload failed:', error.message); return node; }
                     const { data } = supabaseClient.storage.from(CLOUD_BUCKET).getPublicUrl(path);
                     changed = true;
@@ -266,135 +386,66 @@ async function cloudExternalizeMedia(value, minLength = CLOUD_MEDIA_LIMIT) {
     return { value: out, changed };
 }
 
-// The browser keeps only ~5 MB per site. Photos saved as base64 text (products, profiles, gallery...)
-// eat that quickly, and then ANY save fails -- even a tiny one like adding a video.
-function describeStorageUsage() {
-    const rows = [];
-    for (let i = 0; i < localStorage.length; i++) {
-        const k = localStorage.key(i);
-        rows.push([k, (localStorage.getItem(k) || '').length * 2]);
+// Keep stable object references in records. Signed links live only in this tab.
+const mediaPrefix = SUPABASE_URL + '/storage/v1/object/public/' + CLOUD_BUCKET + '/';
+const signedMedia = new Map();
+const mediaSrc = src => signedMedia.get(src)?.url || src;
+async function prepareMedia(data) {
+    const refs = new Set();
+    const add = url => {
+        if (typeof url === 'string' && url.startsWith(mediaPrefix) && !(signedMedia.get(url)?.expires > Date.now())) refs.add(url);
+    };
+    for (const item of [...(data.ca_products || []), ...(data.ca_services || [])]) add(item.image);
+    for (const item of data.ca_about_videos || []) add(item.url);
+    for (const task of data.ca_tasks || []) {
+        Object.values(task.repairPhotos || {}).forEach(add);
+        (task.techNotes?.photos || []).forEach(add);
     }
-    rows.sort((a, b) => b[1] - a[1]);
-    const total = rows.reduce((n, r) => n + r[1], 0);
-    return { total, top: rows.slice(0, 3).map(r => `${r[0]} ${(r[1] / 1048576).toFixed(1)} MB`).join(', ') };
-}
-
-// Moves every embedded image/video (anything over ~20 KB) into cloud storage and keeps only its link.
-async function freeBrowserStorage() {
-    if (typeof supabaseClient === 'undefined' || !supabaseClient) return false;
-    let freed = false;
-    for (const key of CLOUD_SYNC_KEYS) {
-        const raw = localStorage.getItem(key);
-        if (!raw || raw.length < 40000) continue;
-        const local = cloudParse(raw);
-        if (local === null) continue;
-        const media = await cloudExternalizeMedia(local, 20 * 1024);
-        if (media.changed) {
-            cloudWriteLocal(key, media.value);
-            freed = true;
-        }
-    }
-    if (freed) { cloudApplyToState(); cloudRerender(); }
-    return freed;
-}
-
-async function cloudPush(key) {
-    if (!supabaseClient || !cloud.ready) return;
-    if (cloud.pushing[key]) { cloudQueuePush(key); return; }
-    cloud.pushing[key] = true;
-    try {
-        for (let attempt = 0; attempt < 4; attempt++) {
-            const { data: row, error: readErr } = await supabaseClient
-                .from(CLOUD_TABLE).select('value,version').eq('key', key).maybeSingle();
-            if (readErr) { cloudWarn(readErr); return; }
-
-            const rawBeforePush = localStorage.getItem(key);
-            let local = cloudParse(rawBeforePush);
-            if (local === null) return;
-
-            const media = await cloudExternalizeMedia(local);
-            local = media.value;
-
-            let toWrite = local;
-            if (row && cloudIsIdArray(local) && cloudIsIdArray(row.value)) {
-                toWrite = cloudMergeById(row.value, local, cloud.deleted[key], key);
-            }
-            const payload = cloudStripSecrets(key, toWrite);
-
-            let newVersion = null;
-            if (!row) {
-                const { error } = await supabaseClient.from(CLOUD_TABLE).insert({ key, value: payload, version: 1 });
-                if (!error) newVersion = 1;
-                else if (error.code !== '23505') { cloudWarn(error); return; }
-            } else {
-                const { data: upd, error } = await supabaseClient.from(CLOUD_TABLE)
-                    .update({ value: payload, version: row.version + 1, updated_at: new Date().toISOString() })
-                    .eq('key', key).eq('version', row.version).select('version');
-                if (error) { cloudWarn(error); return; }
-                if (upd && upd.length) newVersion = upd[0].version;
-            }
-            if (newVersion === null) continue; // someone else wrote first — retry with fresh data
-
-            cloud.versions[key] = newVersion;
-            cloudSaveVersions();
-            // A clear or reimport during an upload must win over the in-flight snapshot.
-            if (['ca_tasks', 'ca_customer_folders', 'ca_import_ledger'].includes(key) &&
-                localStorage.getItem(key) !== rawBeforePush) {
-                cloudQueuePush(key);
-                return;
-            }
-            delete cloud.deleted[key];
-            // Keep this device identical to what is now in the cloud (merged items, uploaded media URLs).
-            if (media.changed || toWrite !== local) {
-                cloudWriteLocal(key, key === 'ca_users' ? cloudStripSecrets(key, toWrite) : toWrite);
-                if (key === 'ca_live_locations') {
-                    // Positions change every few seconds: only the Map is refreshed, not the whole page.
-                    if (typeof refreshLiveMap === 'function') refreshLiveMap();
-                } else {
-                    cloudApplyToState();
-                    cloudRerender();
-                }
-            }
-            return;
-        }
-    } finally {
-        cloud.pushing[key] = false;
+    if (!refs.size) return;
+    const paths = [...refs].map(url => url.slice(mediaPrefix.length));
+    const bucket = supabaseClient.storage.from(CLOUD_BUCKET);
+    const {data:links,error} = await bucket.createSignedUrls(paths,3600);
+    if (error) return;
+    for (const link of links || []) {
+        if (link.signedUrl) signedMedia.set(mediaPrefix + link.path,{url:link.signedUrl,expires:Date.now()+3000000});
     }
 }
+setInterval(() => {
+    if (cloud.ready && !document.hidden) prepareMedia({ca_products:state.products,ca_services:state.services,
+        ca_about_videos:state.aboutVideos,ca_tasks:state.tasks}).catch(() => {});
+},300000);
 
-function cloudWarn(error) {
-    console.warn('[Cloud Sync]', error && error.message, error);
-    if (typeof showToast === 'function') {
-        const reason = (error && (error.message || error.details || error.code)) || 'unknown error';
-        showToast('Cloud save failed: ' + reason, 'error', 8000);
-    }
+async function uploadJobImage(blob) {
+    const path = 'jobs/' + cloud.section + '/' + crypto.randomUUID() + '.jpg';
+    const bucket = supabaseClient.storage.from(CLOUD_BUCKET);
+    const {error} = await bucket.upload(path,blob,{contentType:blob.type || 'image/jpeg',upsert:false});
+    if (error) throw error;
+    const {data,error:readError} = await bucket.createSignedUrl(path,3600);
+    if (readError) throw readError;
+    signedMedia.set(mediaPrefix + path,{url:data.signedUrl,expires:Date.now()+3000000});
+    return mediaPrefix + path;
 }
+function cloudParse(raw) { try { return JSON.parse(raw); } catch { return null; } }
 
-function cloudWriteLocal(key, value) {
-    cloud.applying = true;
-    try { window.__rawSetItem(key, JSON.stringify(value)); } finally { cloud.applying = false; }
-}
-
-// Copy what is now in localStorage into the live `state` object.
 function cloudApplyToState() {
     if (typeof state === 'undefined') return;
-    const get = (k, fallback) => { const v = cloudParse(localStorage.getItem(k)); return v === null ? fallback : v; };
-    state.users = get('ca_users', state.users);
-    state.products = get('ca_products', state.products);
-    state.services = get('ca_services', state.services);
-    state.allOrders = get('ca_orders', state.allOrders);
+    const get = (k, fallback) => { const v = cloudParse(appStorage.getItem(k)); return v === null ? fallback : v; };
+    state.users = get('ca_users', []);
+    state.products = get('ca_products', nonAcView() ? [] : INITIAL_PRODUCTS);
+    state.services = get('ca_services', nonAcView() ? [] : INITIAL_TECH_SERVICES);
+    state.allOrders = get('ca_orders', []);
     for (const key of ['ca_tasks', 'ca_customer_folders']) {
         const cached = get(key, null);
         if (!cached) continue;
         const clean = withoutClearedArabi(key, cached);
-        if (clean !== cached) localStorage.setItem(key, JSON.stringify(clean));
+        if (clean !== cached) appStorage.setItem(key, JSON.stringify(clean));
     }
-    state.allTasks = get('ca_tasks', state.allTasks);
+    state.allTasks = get('ca_tasks', []);
     if (typeof loadAreas === 'function') state.areas = loadAreas();
     if (typeof loadAboutVideos === 'function') state.aboutVideos = loadAboutVideos();
     if (typeof loadCustomJobs === 'function') state.customJobs = loadCustomJobs();
     if (typeof loadCustomerFolders === 'function') state.customerFolders = loadCustomerFolders();
-    state.revenueResetBaseline = Number(localStorage.getItem('ca_revenue_reset_baseline') || 0);
+    state.revenueResetBaseline = Number(appStorage.getItem('ca_revenue_reset_baseline') || 0);
     if (state.currentUser && Array.isArray(state.users)) {
         const fresh = state.users.find(u => u.id === state.currentUser.id);
         state.currentUser = fresh || null;
@@ -409,95 +460,6 @@ function cloudRerender() {
         if (typeof renderApp === 'function') renderApp();
         if (typeof navigateTo === 'function' && typeof getCurrentViewId === 'function') navigateTo(typeof getCurrentRoute === 'function' ? getCurrentRoute() : getCurrentViewId(), true);
     } catch (e) { console.warn('[Cloud Sync] re-render failed:', e); }
-}
-
-// Download keys that changed in the cloud. `first` = first run on this device.
-async function cloudPull(first) {
-    if (!supabaseClient) return false;
-    const { data: heads, error } = await supabaseClient.from(CLOUD_TABLE).select('key,version');
-    if (error) { console.warn('[Cloud Sync] pull failed:', error.message); return false; }
-
-    const remoteKeys = new Set((heads || []).map(h => h.key));
-    const stale = (heads || []).filter(h =>
-        CLOUD_SYNC_KEYS.includes(h.key) && !cloud.timers[h.key] && !cloud.pushing[h.key] &&
-        (cloud.versions[h.key] !== h.version || localStorage.getItem(h.key) === null));
-
-    let changed = false;
-    let locChanged = false;
-    if (stale.length) {
-        const { data: rows, error: rowsErr } = await supabaseClient
-            .from(CLOUD_TABLE).select('key,value,version').in('key', stale.map(s => s.key));
-        if (rowsErr) { console.warn('[Cloud Sync] pull failed:', rowsErr.message); return false; }
-        for (const row of rows || []) {
-            if (cloud.timers[row.key] || cloud.pushing[row.key]) continue;
-            const localRaw = localStorage.getItem(row.key);
-            const local = cloudParse(localRaw);
-            const neverSynced = !cloud.versions[row.key];
-            let next = row.value;
-            let needsPush = false;
-
-            if (row.key === 'ca_users') next = cloudStripSecrets(row.key, next);
-
-            // First time this device meets the cloud: keep items it already had locally (e.g. the admin's old data).
-            if (neverSynced && local !== null && cloudIsIdArray(local) && cloudIsIdArray(row.value)) {
-                const localOnly = local.filter(i => !row.value.some(r => r.id === i.id));
-                const merged = localOnly.concat(row.value);
-                needsPush = localOnly.length > 0;
-                next = row.key === 'ca_users' ? cloudStripSecrets(row.key, merged) : merged;
-            }
-            if (row.key === 'ca_import_ledger' && Array.isArray(local) && Array.isArray(next)) {
-                const known = new Set(next.map(i => i.id));
-                const pending = local.filter(i => (i.id.startsWith('removed-arabi:') || i.id.startsWith('arabi:')) && !known.has(i.id));
-                if (pending.length) { next = next.concat(pending); needsPush = true; }
-            }
-            cloud.versions[row.key] = row.version;
-            if (JSON.stringify(next) !== JSON.stringify(local)) {
-                cloudWriteLocal(row.key, next);
-                if (row.key === 'ca_live_locations') locChanged = true; else changed = true;
-            }
-            if (needsPush) cloudQueuePush(row.key);
-        }
-        cloudSaveVersions();
-    }
-
-    // Keys that exist on this device but not in the cloud yet -> upload them (first-run seeding).
-    if (first) {
-        CLOUD_SYNC_KEYS.forEach(k => {
-            if (!remoteKeys.has(k) && localStorage.getItem(k) !== null) cloudQueuePush(k);
-        });
-    }
-    if (locChanged && typeof refreshLiveMap === 'function') refreshLiveMap();
-    return changed;
-}
-
-async function cloudInit() {
-    if (!supabaseClient || cloud.initDone) return;
-    cloud.initDone = true;
-    let changed = false;
-    try { changed = await cloudPull(true); } catch (e) { console.warn('[Cloud Sync] init failed:', e); }
-    cloud.ready = true;
-    Object.keys(cloud.dirty).forEach(k => cloudQueuePush(k));
-    cloud.dirty = {};
-    if (changed) { cloudApplyToState(); cloudRerender(); }
-
-    setInterval(async () => {
-        if (document.hidden) return;
-        try {
-            const didChange = await cloudPull(false);
-            if (didChange) { cloudApplyToState(); cloudRerender(); }
-            else if (cloud.renderPending) cloudRerender();
-        } catch (e) { /* try again next tick */ }
-    }, CLOUD_POLL_MS);
-    document.addEventListener('visibilitychange', () => { if (!document.hidden) cloudPull(false).then(c => { if (c) { cloudApplyToState(); cloudRerender(); } }); });
-}
-
-function startCloud() {
-    if (supabaseClient) cloudInit();
-}
-if (document.readyState === 'loading') {
-    window.addEventListener('DOMContentLoaded', () => setTimeout(startCloud, 0));
-} else {
-    setTimeout(startCloud, 0);
 }
 
 // ================= END CLOUD SYNC =================
@@ -555,7 +517,7 @@ const REQUIRE_LOCATION_SHARE = true;
 
 function loadAreas() {
     try {
-        const stored = JSON.parse(localStorage.getItem('ca_areas'));
+        const stored = JSON.parse(appStorage.getItem('ca_areas'));
         if (Array.isArray(stored)) return stored.filter(a => a && a.name);
     } catch (e) { /* fall through to defaults */ }
     return INITIAL_AREAS.map(a => ({ ...a }));
@@ -564,7 +526,7 @@ function loadAreas() {
 // Jobs / departments added by the admin with "Add Job" (on top of the built-in STAFF_CATEGORIES).
 function loadCustomJobs() {
     try {
-        const stored = JSON.parse(localStorage.getItem('ca_custom_jobs'));
+        const stored = JSON.parse(appStorage.getItem('ca_custom_jobs'));
         if (Array.isArray(stored)) return stored.filter(j => j && j.id && j.category && j.en);
     } catch (e) { /* fall through */ }
     return [];
@@ -572,7 +534,7 @@ function loadCustomJobs() {
 
 function loadAboutVideos() {
     try {
-        const stored = JSON.parse(localStorage.getItem('ca_about_videos'));
+        const stored = JSON.parse(appStorage.getItem('ca_about_videos'));
         if (Array.isArray(stored)) return stored.filter(v => v && v.url);
     } catch (e) { /* no saved videos yet */ }
     return [];
@@ -582,7 +544,7 @@ const INITIAL_TASKS = [];
 
 const ADMIN_EMAIL = 'moayadahmed922@gmail.com';
 
-// Every ID / serial in the system (customers, orders, repair requests, tasks, chats...) starts with "AC".
+// Keep existing references stable. Appliance-only records use the company initials.
 // The `prefix` argument is kept so older calls still work, but it no longer shows up in the ID.
 function createDateBasedId(prefix) {
     const now = new Date();
@@ -593,7 +555,7 @@ function createDateBasedId(prefix) {
     let tries = 0;
     do {
         const randomDigits = Array.from({ length: 6 }, () => Math.floor(Math.random() * 10)).join('');
-        id = `AC-${year}${month}${day}-${randomDigits}`;
+        id = `${nonAcView() ? 'CA' : 'AC'}-${year}${month}${day}-${randomDigits}`;
     } while (idAlreadyUsed(id) && ++tries < 50);
     return id;
 }
@@ -608,7 +570,7 @@ function idAlreadyUsed(id) {
 // Older records keep the ID they were saved with (changing it would break their links), but they are
 // SHOWN with the AC prefix too, so the whole system reads the same.
 function acId(id) {
-    return String(id === undefined || id === null ? '' : id).replace(/^(REP|ORD|TSK|USR|CF|CHAT|INS|JOB|IMG|VID|TEST|H)-(?=\d)/, 'AC-');
+    return String(id ?? '').replace(/^(REP|ORD|TSK|USR|CF|CHAT|INS|JOB|IMG|VID|TEST|H)-(?=\d)/, nonAcView() ? 'CA-' : 'AC-');
 }
 
 // ---------- Small shared helpers ----------
@@ -778,7 +740,7 @@ function applianceBadge(task) {
 
 function refreshApplianceFilter(id) {
     const select = document.getElementById(id);
-    const scope = nonAcView() ? 'non-ac' : 'all';
+    const scope = cloud.section || 'all';
     if (!select || (select.dataset.lang === state.currentLang && select.dataset.scope === scope)) return;
     const previous = availableAppliances().includes(select.value) ? select.value : '';
     select.dataset.scope = scope;
@@ -789,39 +751,17 @@ function refreshApplianceFilter(id) {
     select.dataset.lang = state.currentLang;
 }
 
-// Match the staff login independently of the displayed name and position.
-function limitedExecutive(user) {
-    if (!user) return false;
-    if (user.jobScope === 'non-ac') return true;
-    const matches = name => normalizeIntakeText(String(name || '').normalize('NFKC'))
-        .replace(/[\s\p{Cf}]/gu, '') === 'محمدهاشم';
-    return (isStaffRole(user.role) && matches(user.username)) ||
-        (user.role === 'executive' && matches(user.name));
-}
-
-function nonAcView() {
-    return limitedExecutive(state.currentUser);
-}
-
-// Jobs keep their appliance for their lifetime. Loads/deletions replace the
-// array and local insertions change its length. Keep the original job objects.
-const scopedLists = new WeakMap();
-function dashboardRecords(user, records) {
-    if (!limitedExecutive(user)) return records;
-    let view = scopedLists.get(records);
-    if (!view || view.length !== records.length) {
-        view = { length: records.length, rows: records.filter(isNonAcAppliance) };
-        scopedLists.set(records, view);
-    }
-    return view.rows;
+function nonAcView() { return cloud.section === 'other'; }
+function inSection(job) {
+    return !cloud.section || isNonAcAppliance(job) === nonAcView();
 }
 
 function availableAppliances() {
-    return Object.keys(APPLIANCES).filter(key => key !== 'ac' || !nonAcView());
+    return Object.keys(APPLIANCES).filter(appliance => inSection({appliance}));
 }
 
 function matchesTaskAppliance(task) {
-    if (nonAcView() && !isNonAcAppliance(task)) return false;
+    if (!inSection(task)) return false;
     const selected = document.getElementById('taskAppliance')?.value;
     return !selected || applianceOf(task) === selected;
 }
@@ -1032,13 +972,13 @@ function getTaskWaitingSince(task) {
 
 // A task counts as "not assigned" when nobody is on it, or the technician on it no longer exists.
 function isTaskUnassigned(task) {
-    return !(isValidAssignee(task.assignedTo) || isValidAssignee(task.assistantTo));
+    return !(isValidAssignee(task.assignedTo,false) || isValidAssignee(task.assistantTo,true));
 }
 
 // A task can have a technician (assignedTo) and an assistant (assistantTo) working on it side by side.
 // Both see it, both can work on it, and whoever marks it Done closes it for both.
-function isValidAssignee(username) {
-    return !!username && state.users.some(u => u.username === username && u.role === 'technician');
+function isValidAssignee(username,assistant) {
+    return !!username && state.users.some(u => u.username === username && (assistant ? isAssistantUser(u) : isPlainTechnician(u)));
 }
 
 function isAssistantUser(user) {
@@ -1081,16 +1021,6 @@ function purgeOrders(shouldRemove) {
     return true;
 }
 
-// Cleans up leftovers of customers deleted earlier: their orders, and tasks whose order is gone.
-function purgeOrphans() {
-    if (nonAcView()) return false;
-    const names = new Set(state.users.map(u => u.username.toLowerCase()));
-    let changed = purgeOrders(o => o.username && !names.has(String(o.username).toLowerCase()));
-    const ids = new Set(state.orders.map(o => o.id));
-    const before = state.tasks.length;
-    state.allTasks = state.allTasks.filter(t => !t.orderId || ids.has(t.orderId));
-    return changed || state.tasks.length !== before;
-}
 
 function isTaskLate(task) {
     // Once a technician has accepted it (In Progress) or it's Done, it's never "late" —
@@ -1105,8 +1035,8 @@ function isTaskLate(task) {
 function checkLateTasks() {
     if (!state.currentUser || getCurrentViewId() !== 'admin-dashboard') return;
     if (!isTopAdmin(state.currentUser.role) && state.currentUser.role !== 'hr') return;
-    state.allTasks = JSON.parse(localStorage.getItem('ca_tasks')) || state.allTasks;
-    state.allOrders = JSON.parse(localStorage.getItem('ca_orders')) || state.allOrders;
+    state.allTasks = JSON.parse(appStorage.getItem('ca_tasks')) || state.allTasks;
+    state.allOrders = JSON.parse(appStorage.getItem('ca_orders')) || state.allOrders;
     if (getTaskBoardSignature() !== taskBoardSignature) renderAdminDashboard();
 }
 
@@ -1157,7 +1087,6 @@ function getSheetCollectedAmount() {
 // Exclude calendar entries created from customer-submitted insurance orders: the
 // related Approved order is already counted above, so it must never count twice.
 function getManualInsurancePayments() {
-    if (nonAcView()) return [];
     const folders = Array.isArray(state.customerFolders) ? state.customerFolders : [];
     const users = new Map(state.users.map(u => [String(u.username || '').toLowerCase(), u]));
     const entries = [];
@@ -1451,7 +1380,7 @@ async function sendAutomatedAdminNotification(order) {
 
     // 1. Optional EmailJS dispatch
     try {
-        const emailjsConfig = JSON.parse(localStorage.getItem('ca_emailjs_config') || 'null');
+        const emailjsConfig = JSON.parse(appStorage.getItem('ca_emailjs_config') || 'null');
         if (window.emailjs && emailjsConfig && emailjsConfig.serviceId && emailjsConfig.templateId && emailjsConfig.publicKey) {
             emailjs.init(emailjsConfig.publicKey);
             await emailjs.send(emailjsConfig.serviceId, emailjsConfig.templateId, {
@@ -1562,65 +1491,14 @@ function notifyAdminAboutOrder(order) {
     // Non-blocking automated background delivery
     sendAutomatedAdminNotification(order);
 }
-// NOTE: Customer Services and Technician staff are NO LONGER hardcoded here. The head admin creates
-// those accounts from the admin dashboard ("Create Staff Account") so they are never
-// forced through the public customer signup form.
-const INITIAL_USERS = [
-    { id: 'USR-20260911000001', username: 'admin', role: 'head-admin', name: 'Eng. Ahmed', whatsapp: '+20 100 000 0000', contactPhone: '+20 100 000 0000', joinedDate: '2026-01-01' },
-    { id: 'USR-20260911000006', username: 'ahmed', role: 'customer', name: 'Ahmed Hassan', whatsapp: '+20 101 234 5678', contactPhone: '+20 101 234 5678', joinedDate: '2026-08-15' },
-    { id: 'USR-20260911000007', username: 'coco', role: 'customer', name: 'Coco', whatsapp: '+20 106 587 6092', contactPhone: '+20 106 587 6092', joinedDate: '2026-09-01' },
-    // Without at least one 'hr' (Customer Services) account, the "Chat with CS" bot flow
-    // has no one to round-robin-assign to and always reports "no agent available".
-    { id: 'USR-20260911000008', username: 'cs1', role: 'hr', name: 'Mona Samir', whatsapp: '+20 111 222 3344', contactPhone: '+20 111 222 3344', joinedDate: '2026-01-05' }
-];
-
-const INITIAL_ORDERS = [
-    {
-        id: 'INS-591',
-        date: '2026-09-07',
-        userId: 'USR-20260911000007',
-        username: 'coco',
-        itemTitle: 'Monthly Protection Insurance (#5245)',
-        amount: 100,
-        type: 'Insurance',
-        insurancePaid: '100 EGP / Month',
-        gateway: 'Vodafone Cash (Ref: 01065876092)',
-        status: 'Active / Verified'
-    },
-    {
-        id: 'ORD-771',
-        date: '2026-09-01',
-        userId: 'USR-20260911000006',
-        username: 'ahmed',
-        itemTitle: 'Carrier Inverter 2.25 HP Split AC',
-        amount: 28500,
-        type: 'Product',
-        insurancePaid: 'No',
-        gateway: 'Card',
-        status: 'Completed'
-    },
-    {
-        id: 'INS-902',
-        date: '2026-09-05',
-        userId: 'USR-20260911000006',
-        username: 'ahmed',
-        itemTitle: 'Monthly Unit Protection Insurance',
-        amount: 100,
-        type: 'Insurance',
-        insurancePaid: '100 EGP / Month',
-        gateway: 'InstaPay (Ref: INSTA-8821)',
-        status: 'Active / Verified'
-    }
-];
-
 let state = {
-    users: JSON.parse(localStorage.getItem('ca_users')) || INITIAL_USERS,
-    products: JSON.parse(localStorage.getItem('ca_products')) || INITIAL_PRODUCTS,
-    services: JSON.parse(localStorage.getItem('ca_services')) || INITIAL_TECH_SERVICES,
-    get orders() { return dashboardRecords(this.currentUser, this.allOrders); },
-    allOrders: JSON.parse(localStorage.getItem('ca_orders')) || INITIAL_ORDERS,
-    get tasks() { return dashboardRecords(this.currentUser, this.allTasks); },
-    allTasks: JSON.parse(localStorage.getItem('ca_tasks')) || INITIAL_TASKS,
+    users: [],
+    products: INITIAL_PRODUCTS,
+    services: INITIAL_TECH_SERVICES,
+    get orders() { return this.allOrders; },
+    allOrders: [],
+    get tasks() { return this.allTasks; },
+    allTasks: [],
     areas: loadAreas(),
     aboutVideos: loadAboutVideos(),
     customJobs: loadCustomJobs(),
@@ -1629,164 +1507,25 @@ let state = {
     // as someone else in another tab can never switch the account of this tab on refresh.
     currentUser: null,
     authMode: 'login',
-    currentLang: localStorage.getItem('ca_lang') || 'en',
-    revenueResetBaseline: Number(localStorage.getItem('ca_revenue_reset_baseline') || 0)
+    currentLang: appStorage.getItem('ca_lang') || 'en',
+    revenueResetBaseline: Number(appStorage.getItem('ca_revenue_reset_baseline') || 0)
 };
-
-// Ensure users have unique IDs
-state.users.forEach((u, idx) => {
-    if (!u.id) u.id = `AC-20260911` + String(idx + 1).padStart(6, '0');
-});
-if (state.currentUser && !state.currentUser.id) {
-    const matched = state.users.find(u => u.username && u.username.toLowerCase() === state.currentUser.username.toLowerCase());
-    state.currentUser.id = matched ? matched.id : createDateBasedId('USR');
-}
-// Ensure all orders have userId backfilled
-state.orders.forEach(o => {
-    if (!o.userId && o.username) {
-        const u = state.users.find(user => user.username && user.username.toLowerCase() === o.username.toLowerCase());
-        if (u && u.id) o.userId = u.id;
-    }
-});
-
-// Auto update admin name if stored as "System Administrator" in existing local Storage
-if (state.currentUser && state.currentUser.role === 'admin' && state.currentUser.name === 'System Administrator') {
-    state.currentUser.name = 'System Admin';
-}
-state.users.forEach(u => {
-    if (u.role === 'admin' && u.name === 'System Administrator') {
-        u.name = 'System Admin';
-    }
-});
-// Head admin is now "Eng. Ahmed" — rename any browser that still has an old/different
-// name stored for the head-admin account (e.g. "System Admin" or a previously edited name).
-state.users.forEach(u => {
-    if (u.role === 'head-admin' && u.name !== 'Eng. Ahmed') {
-        u.name = 'Eng. Ahmed';
-    }
-});
-if (state.currentUser && state.currentUser.role === 'head-admin' && state.currentUser.name !== 'Eng. Ahmed') {
-    state.currentUser.name = 'Eng. Ahmed';
-}
-// Retire legacy password hashes without scheduling a cloud write.
-if (state.users.some(u => 'password' in u)) {
-    state.users = cloudStripSecrets('ca_users', state.users);
-    cloudWriteLocal('ca_users', state.users);
-}
-
-// The Insurance page was removed — insurance is now a repair service, so make
-// sure the service exists even in browsers that already stored older data.
-if (!state.services.some(s => s.id === 's5')) {
-    state.services.push({ id: 's5', name: 'Cooling Art Protection Insurance', price: 100, desc: 'Monthly protection plan covering breakdowns, electrical failures and Freon gas leaks — 100 EGP per month for up to two years. Pay via InstaPay or Vodafone Cash.', image: '' });
-    saveState();
-}
 
 let userToDeleteId = null;
 
-// If the browser's ~5 MB is full, a save throws. Besides reporting it, start moving big images to the
-// cloud in the background and save again, so the site heals itself instead of silently losing changes.
 function saveState() {
-    try {
-        saveStateCore();
-    } catch (err) {
-        if (typeof freeBrowserStorage === 'function') {
-            freeBrowserStorage().then(freed => { if (freed) { try { saveStateCore(); } catch (e) { /* still full */ } } }).catch(() => { });
-        }
-        throw err;
-    }
-}
-
-function saveStateCore() {
-    for (const user of state.users) if (limitedExecutive(user)) user.jobScope = 'non-ac';
-    localStorage.setItem('ca_users', JSON.stringify(state.users));
-    localStorage.setItem('ca_products', JSON.stringify(state.products));
-    localStorage.setItem('ca_services', JSON.stringify(state.services));
-    localStorage.setItem('ca_orders', JSON.stringify(state.allOrders));
-    localStorage.setItem('ca_tasks', JSON.stringify(state.allTasks));
-    localStorage.setItem('ca_areas', JSON.stringify(state.areas));
-    localStorage.setItem('ca_about_videos', JSON.stringify(state.aboutVideos || []));
-    localStorage.setItem('ca_custom_jobs', JSON.stringify(state.customJobs || []));
-    localStorage.setItem('ca_customer_folders', JSON.stringify(state.customerFolders || []));
+    appStorage.setItem('ca_users', JSON.stringify(state.users));
+    appStorage.setItem('ca_products', JSON.stringify(state.products));
+    appStorage.setItem('ca_services', JSON.stringify(state.services));
+    appStorage.setItem('ca_orders', JSON.stringify(state.allOrders));
+    appStorage.setItem('ca_tasks', JSON.stringify(state.allTasks));
+    appStorage.setItem('ca_areas', JSON.stringify(state.areas));
+    appStorage.setItem('ca_about_videos', JSON.stringify(state.aboutVideos || []));
+    appStorage.setItem('ca_custom_jobs', JSON.stringify(state.customJobs || []));
+    appStorage.setItem('ca_customer_folders', JSON.stringify(state.customerFolders || []));
     try { sessionStorage.setItem('ca_current_user', JSON.stringify(state.currentUser ? { id: state.currentUser.id } : null)); } catch (e) { /* storage unavailable */ }
-    localStorage.setItem('ca_revenue_reset_baseline', String(state.revenueResetBaseline || 0));
+    appStorage.setItem('ca_revenue_reset_baseline', String(state.revenueResetBaseline || 0));
 
-    // Auto-sync orders to Supabase Database in the background
-    debounceSyncOrdersToSupabase();
-}
-
-let syncOrdersTimeout = null;
-function debounceSyncOrdersToSupabase() {
-    if (syncOrdersTimeout) clearTimeout(syncOrdersTimeout);
-    syncOrdersTimeout = setTimeout(() => {
-        syncOrdersToSupabase(false);
-    }, 2000);
-}
-
-// Syncs all orders & repair requests to Supabase table "orders_and_services"
-async function syncOrdersToSupabase(showNotification = false) {
-    if (!supabaseClient) {
-        if (showNotification) showToast('Supabase SDK not connected.', 'error');
-        return;
-    }
-    if (!state.orders || state.orders.length === 0) {
-        if (showNotification) showToast(L('No orders found to back up.', 'لا توجد طلبات للنسخ الاحتياطي.'), 'info');
-        return;
-    }
-    try {
-        const payload = buildOrderRecords();
-
-        const { error } = await supabaseClient
-            .from('orders_and_services')
-            .upsert(payload, { onConflict: 'id', returning: 'minimal' });
-
-        if (error) {
-            console.warn('[Supabase Sync] Error during orders backup:', error.message, error);
-            if (showNotification) {
-                // Detect RLS / permission errors specifically
-                const isRLS = error.message && (error.message.includes('permission denied') || error.code === '42501');
-                if (isRLS) {
-                    showToast('⚠️ Supabase RLS is blocking the backup. Go to Supabase → Table Editor → orders_and_services → RLS → Disable RLS (or add an INSERT policy for the anon role).', 'error', 8000);
-                } else {
-                    showToast(`Backup error: ${error.message}`, 'error');
-                }
-            }
-        } else {
-            console.log('[Supabase Sync] Successfully backed up orders to Supabase DB table "orders_and_services"');
-            if (showNotification) showToast(L(`✅ Backed up ${payload.length} orders to Supabase!`, `✅ تم النسخ الاحتياطي لـ ${payload.length} طلب على Supabase!`), 'success');
-        }
-    } catch (err) {
-        console.warn('[Supabase Sync] Exception during sync:', err);
-        if (showNotification) showToast('Supabase connection error. Check console for details.', 'error');
-    }
-}
-window.syncOrdersToSupabase = syncOrdersToSupabase;
-
-// One record per order. Used by the Supabase backup and by the Excel download.
-function buildOrderRecords() {
-    return state.orders.map(o => {
-        const customerUser = state.users.find(u => u.username.toLowerCase() === (o.username || '').toLowerCase());
-        const task = state.tasks.find(t => t.orderId === o.id);
-        return {
-            id: o.id,
-            order_ref: o.id,
-            status: o.status || 'Pending',
-            date: o.date || '',
-            type: o.type || 'Product',
-            username: o.username || '',
-            customer_name: customerUser ? (customerUser.name || o.username) : o.username,
-            customer_phone: customerUser ? (customerUser.contactPhone || customerUser.whatsapp || '') : '',
-            item_title: o.itemTitle || '',
-            amount: o.amount || 0,
-            gateway: o.gateway || '',
-            location: o.location || '',
-            customer_address: o.customerAddress || '',
-            assigned_tech: task ? task.assignedTo : '',
-            notes: o.notes || '',
-            rating: o.customerFeedback ? o.customerFeedback.rating : null,
-            feedback: o.customerFeedback ? o.customerFeedback.text : null,
-            updated_at: new Date().toISOString()
-        };
-    });
 }
 
 // One documented, language-independent column order for download AND re-import.
@@ -1909,8 +1648,8 @@ function getAllGlobalOrders() {
 }
 function downloadOrdersExcel() {
     if (!canExportExcel()) return;
-    state.allOrders = JSON.parse(localStorage.getItem('ca_orders')) || state.allOrders;
-    state.allTasks = JSON.parse(localStorage.getItem('ca_tasks')) || state.allTasks;
+    state.allOrders = JSON.parse(appStorage.getItem('ca_orders')) || state.allOrders;
+    state.allTasks = JSON.parse(appStorage.getItem('ca_tasks')) || state.allTasks;
     makeSystemOrdersWorkbook(getAllGlobalOrders(), `orders-and-repairs-${getLocalDateString()}.xlsx`);
 }
 // "YYYY-MM-DD" (local) for a date string or ISO timestamp; '' when it is not a date.
@@ -1957,8 +1696,8 @@ function downloadFinishedTasksExcel() {
     if (!canExportExcel()) return;
     const r = readExportRange();
     if (!r) return;
-    state.allOrders = JSON.parse(localStorage.getItem('ca_orders')) || state.allOrders;
-    state.allTasks = JSON.parse(localStorage.getItem('ca_tasks')) || state.allTasks;
+    state.allOrders = JSON.parse(appStorage.getItem('ca_orders')) || state.allOrders;
+    state.allTasks = JSON.parse(appStorage.getItem('ca_tasks')) || state.allTasks;
     const orders = getExportOrders(r.from, r.to);
     if (!orders.length) {
         showToast(L('Nothing found for these dates.', 'لا توجد بيانات في هذه التواريخ.'), 'info');
@@ -1968,7 +1707,7 @@ function downloadFinishedTasksExcel() {
 }
 function downloadArabiExcel() {
     if (!canUseArabi()) return;
-    state.allTasks = JSON.parse(localStorage.getItem('ca_tasks')) || state.allTasks;
+    state.allTasks = JSON.parse(appStorage.getItem('ca_tasks')) || state.allTasks;
     makeSystemOrdersWorkbook(getArabiTasks().map(makeArabiOrder), `arabi-requests-${getLocalDateString()}.xlsx`);
 }
 function downloadSystemExcelTemplate() {
@@ -2512,8 +2251,8 @@ function t(key, fallback = '') {
 
 function toggleLanguage() {
     state.currentLang = state.currentLang === 'en' ? 'ar' : 'en';
-    localStorage.setItem('ca_lang', state.currentLang);
-    window.location.reload();
+    appStorage.setItem('ca_lang', state.currentLang);
+    syncService().then(() => window.location.reload()).catch(reportSyncError);
 }
 
 function applyLanguage() {
@@ -2996,6 +2735,10 @@ function navigateTo(viewId, fromHistory = false) {
     videoFocusId = videoRoute ? decodeURIComponent(videoRoute[1]) : null;
     if (videoRoute) viewId = 'reviews';
 
+    if (nonAcView() && ['home','products','tech-fix','reviews','about','contact','customer-dashboard'].includes(viewId)) {
+        viewId = state.currentUser?.role === 'technician' ? 'tech-home' : 'admin-dashboard';
+        if (fromHistory) history.replaceState({view:viewId}, '', '#' + viewId);
+    }
     if (viewId === 'user-dashboard') {
         viewId = 'customer-dashboard';
     }
@@ -3193,11 +2936,11 @@ function toggleTheme() {
     if (html.classList.contains('dark')) {
         html.classList.remove('dark');
         html.classList.add('light');
-        localStorage.setItem('ca_theme', 'light');
+        appStorage.setItem('ca_theme', 'light');
     } else {
         html.classList.remove('light');
         html.classList.add('dark');
-        localStorage.setItem('ca_theme', 'dark');
+        appStorage.setItem('ca_theme', 'dark');
     }
 }
 
@@ -3217,7 +2960,7 @@ function getLocationOptionsHtml(selectedLocation = '', includeOther = false) {
         .join('');
 }
 
-if (localStorage.getItem('ca_theme') === 'dark') {
+if (appStorage.getItem('ca_theme') === 'dark') {
     document.documentElement.classList.add('dark');
 }
 
@@ -3380,20 +3123,8 @@ async function handleAuthSubmit(e) {
             }
         }
 
-        const newUser = {
-            id: createDateBasedId('USR'),
-            username: username,
-            role: 'customer',
-            name: name || username,
-            whatsapp: whatsapp,
-            contactPhone: contactPhone,
-            joinedDate: getLocalDateString()
-        };
-
-        state.users.push(newUser);
-        state.currentUser = newUser;
-        saveState();
-        showToast(`Welcome ${newUser.name}! Your account has been registered.`, 'success');
+        try { await beginSession(); } catch { return authUnavailable(); }
+        showToast(L('Account registered.', 'تم إنشاء الحساب.'),'success');
     } else {
         let authenticatedUser = null;
 
@@ -3407,21 +3138,7 @@ async function handleAuthSubmit(e) {
 
                 if (!error && data?.user) {
                     if (data.user.email !== dummyEmail) return authUnavailable();
-                    // Match with local state user record or create one if needed
-                    authenticatedUser = state.users.find(u => u.username.toLowerCase() === username.toLowerCase());
-                    if (!authenticatedUser) {
-                        authenticatedUser = {
-                            id: data.user.id || createDateBasedId('USR'),
-                            username: username,
-                            role: 'customer',
-                            position: null,
-                            name: data.user.user_metadata?.name || username,
-                            whatsapp: data.user.user_metadata?.whatsapp || '',
-                            contactPhone: data.user.user_metadata?.contactPhone || '',
-                            joinedDate: getLocalDateString()
-                        };
-                        state.users.push(authenticatedUser);
-                    }
+                    authenticatedUser = await beginSession();
                 } else {
                     console.warn('[Supabase Auth] Supabase authentication failed:', error?.message);
                     showToast(state.currentLang === 'ar' ? 'اسم المستخدم أو كلمة السر غير صحيحة!' : 'Invalid username or password!', 'error');
@@ -3439,13 +3156,11 @@ async function handleAuthSubmit(e) {
             return;
         }
 
-        state.currentUser = authenticatedUser;
-        saveState();
         showToast(`Welcome back, ${authenticatedUser.name}!`, 'success');
     }
 
     closeAuthModal();
-    botResetForAuthChange(); // Reset chatbot session for the new logged-in user
+    if (!nonAcView()) botResetForAuthChange(); // Reset chatbot session for the new logged-in user
     renderApp();
 
     if (state.currentUser.role === 'technician') {
@@ -3467,38 +3182,39 @@ function closeLogoutModal() {
     document.getElementById('logoutModal').classList.add('hidden');
 }
 
-function confirmLogout() {
-    // Each step is isolated: a failure in one (full browser storage, location cleanup, network)
-    // must never stop the logout from finishing.
-    const step = (label, fn) => { try { fn(); } catch (err) { console.warn('[Logout] ' + label + ' failed:', err); } };
-    step('close modal', closeLogoutModal);
-    const wasTechnician = !!state.currentUser && state.currentUser.role === 'technician';
-    state.currentUser = null;
-    step('clear session', () => { sessionStorage.removeItem('ca_current_user'); localStorage.removeItem('ca_current_user'); });
-    step('save state', saveState);
-    step('supabase sign out', () => {
-        if (!supabaseClient) return;
-        const p = supabaseClient.auth.signOut();
-        if (p && p.catch) p.catch(err => console.warn('[Supabase Auth] SignOut warning:', err));
-    });
-    if (wasTechnician) step('stop location', stopLocationSharing); // the only way to turn technician location off
-    step('reset view', () => {
-        sessionStorage.setItem('ca_last_view', 'home');
-        try { history.replaceState({ view: 'home' }, '', '#home'); } catch (e) { location.hash = '#home'; }
-    });
-    step('reset form', () => { const form = document.getElementById('authForm'); if (form) form.reset(); });
-    step('toast', () => showToast('Logged out safely.', 'info'));
-    step('reset bot', botResetForAuthChange); // Reset chatbot session after logout
-    step('render', renderApp);
-    step('go home', () => navigateTo('home', true));
+async function confirmLogout() {
+    closeLogoutModal();
+    if (state.currentUser?.role === 'technician') stopLocationSharing();
+    document.body.inert = true;
+    try { await syncService(); } catch {
+        if (!confirm(L('Changes could not be saved. Log out and discard unsaved changes?',
+            'تعذّر حفظ التغييرات. تسجيل الخروج وتجاهل التغييرات غير المحفوظة؟'))) {
+            document.body.inert = false;
+            return;
+        }
+    }
+    cloud.ready = false;
+    cloud.values.clear();
+    document.body.hidden = true;
+    for (const k of ['ca_current_user','ca_service_section','ca_last_view','ca_dash_panel','ca_manage_tab']) sessionStorage.removeItem(k);
+    try { await supabaseClient?.auth.signOut({scope:'local'}); } catch { /* clear local token below */ }
+    sessionStorage.removeItem('ca_tab_auth');
+    history.replaceState({view:'home'}, '', '#home');
+    location.reload();
 }
 
 // ================= DELETE USER MODAL FUNCTIONS =================
 let orderToDeleteId = null;
 
+function canManageAccount(u) {
+    return !!u && isTopAdmin(state.currentUser?.role) && u.id !== state.currentUser.id &&
+        u.role !== 'head-admin' && (u.role !== 'executive' || (cloud.canSwitch && u.manageable === true));
+}
+
 function openDeleteUserModal(userId, username) {
     orderToDeleteId = null;
     const targetUser = state.users.find(u => u.id === userId);
+    if (!canManageAccount(targetUser)) return;
     if (targetUser && targetUser.role === 'head-admin') {
         showToast('The head admin account cannot be deleted.', 'error');
         return;
@@ -3570,6 +3286,7 @@ function confirmDeleteUser() {
         closeDeleteUserModal();
         return;
     }
+    if (!canManageAccount(targetUser)) return;
     if (targetUser.role === 'executive' && !isTopAdmin(state.currentUser.role)) {
         showToast('Only the Admin can add or delete an Executive Director.', 'error');
         closeDeleteUserModal();
@@ -3683,7 +3400,7 @@ function isPlaceholderGalleryItem(g) {
 function loadHomeGallery() {
     if (galleryCache) return galleryCache;
     try {
-        const stored = JSON.parse(localStorage.getItem('ca_home_gallery'));
+        const stored = JSON.parse(appStorage.getItem('ca_home_gallery'));
         if (Array.isArray(stored)) {
             galleryCache = stored.filter(g => !isPlaceholderGalleryItem(g));
             return galleryCache;
@@ -3695,7 +3412,7 @@ function loadHomeGallery() {
 
 function saveHomeGallery(images) {
     galleryCache = images;
-    localStorage.setItem('ca_home_gallery', JSON.stringify(images));
+    appStorage.setItem('ca_home_gallery', JSON.stringify(images));
 }
 
 function galleryCloudWarn(error) {
@@ -3965,7 +3682,7 @@ function renderProducts() {
         <div class="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 overflow-hidden shadow-sm flex flex-col justify-between group">
             <div>
                 <div class="h-48 overflow-hidden bg-slate-100">
-                    <img src="${escapeHtml(p.image || PRODUCT_PLACEHOLDER_IMG)}" onerror="this.onerror=null;this.src=PRODUCT_PLACEHOLDER_IMG" class="w-full h-full object-cover group-hover:scale-105 transition duration-500">
+                    <img src="${escapeHtml(mediaSrc(p.image) || PRODUCT_PLACEHOLDER_IMG)}" onerror="this.onerror=null;this.src=PRODUCT_PLACEHOLDER_IMG" class="w-full h-full object-cover group-hover:scale-105 transition duration-500">
                 </div>
                 ${canEdit ? `<div class="flex items-center justify-end gap-2 px-4 pt-3"><button type="button" onclick="copyProductLink('${p.id}')" class="w-8 h-8 rounded-full bg-emerald-50 dark:bg-slate-800 text-emerald-600 hover:bg-emerald-500 hover:text-white flex items-center justify-center transition" title="${L('Copy direct link to this product', 'نسخ رابط مباشر لهذا المنتج')}"><i class="fa-solid fa-link text-xs"></i></button><button type="button" onclick="openEditProductModal('${p.id}')" class="w-8 h-8 rounded-full bg-sky-50 dark:bg-slate-800 text-sky-600 hover:bg-sky-500 hover:text-white flex items-center justify-center transition" title="${L('Edit product', 'تعديل المنتج')}"><i class="fa-solid fa-pen text-xs"></i></button><button type="button" onclick="removeProduct('${p.id}')" class="w-8 h-8 rounded-full bg-red-50 dark:bg-slate-800 text-red-500 hover:bg-red-500 hover:text-white flex items-center justify-center transition" title="${L('Remove product', 'حذف المنتج')}"><i class="fa-solid fa-trash-can text-xs"></i></button></div>` : ''}
                 <div class="p-5 space-y-2">
@@ -3991,6 +3708,7 @@ function renderProducts() {
 let repairAppliance = 'ac';
 
 function selectRepairAppliance(key) {
+    if (!availableAppliances().includes(key)) return;
     repairAppliance = key;
     renderTechServices();
 }
@@ -4007,7 +3725,7 @@ function renderTechServices() {
     const grid = document.getElementById('techServicesGrid');
     const picker = document.getElementById('repairAppliances');
     picker.hidden = !!serviceFocusId;
-    picker.innerHTML = Object.keys(APPLIANCES).map(key => `
+    picker.innerHTML = availableAppliances().map(key => `
         <button type="button" aria-pressed="${key === repairAppliance}" onclick="selectRepairAppliance('${key}')"
             class="rounded-xl px-3 py-3 text-xs font-bold transition ${key === repairAppliance ? 'bg-sky-600 text-white' : 'bg-slate-100 dark:bg-slate-800 hover:text-sky-500'}">
             ${applianceLabel(key)}
@@ -4033,7 +3751,7 @@ function renderTechServices() {
         <div class="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 overflow-hidden shadow-sm flex flex-col justify-between group">
             <div>
                 <div class="h-48 overflow-hidden bg-slate-100 relative">
-                    <img src="${escapeHtml(s.image || PRODUCT_PLACEHOLDER_IMG)}" onerror="this.onerror=null;this.src=PRODUCT_PLACEHOLDER_IMG" class="w-full h-full object-cover group-hover:scale-105 transition duration-500">
+                    <img src="${escapeHtml(mediaSrc(s.image) || PRODUCT_PLACEHOLDER_IMG)}" onerror="this.onerror=null;this.src=PRODUCT_PLACEHOLDER_IMG" class="w-full h-full object-cover group-hover:scale-105 transition duration-500">
                     
                     
                 </div>
@@ -4248,7 +3966,7 @@ let whoEditing = false;
 
 function loadPolicyOverrides() {
     try {
-        const stored = JSON.parse(localStorage.getItem('ca_policies'));
+        const stored = JSON.parse(appStorage.getItem('ca_policies'));
         if (stored && typeof stored === 'object') return stored;
     } catch (e) { /* no edits saved yet */ }
     return {};
@@ -4286,7 +4004,7 @@ function saveWhoEdit() {
     const all = loadPolicyOverrides();
     const lang = state.currentLang || 'en';
     all[lang] = { ...(all[lang] || {}), whoTitle, who };
-    localStorage.setItem('ca_policies', JSON.stringify(all));
+    appStorage.setItem('ca_policies', JSON.stringify(all));
     whoEditing = false;
     renderPolicies();
     showToast(L('Who We Are updated.', 'تم تحديث "من نحن".'), 'success');
@@ -4308,7 +4026,7 @@ function savePolicyEdit() {
     if (!data.title) { showToast(L('The policy needs a title.', 'يجب أن يحتوي النص على عنوان.'), 'error'); return; }
     const all = loadPolicyOverrides();
     all[state.currentLang || 'en'] = data;
-    localStorage.setItem('ca_policies', JSON.stringify(all));
+    appStorage.setItem('ca_policies', JSON.stringify(all));
     policyEditing = false;
     renderPolicies();
     showToast(L('Policy updated.', 'تم تحديث السياسة.'), 'success');
@@ -4319,7 +4037,7 @@ function resetPolicyEdit() {
     if (!window.confirm(L('Restore the original policy text?', 'استعادة نص السياسة الأصلي؟'))) return;
     const all = loadPolicyOverrides();
     delete all[state.currentLang || 'en'];
-    localStorage.setItem('ca_policies', JSON.stringify(all));
+    appStorage.setItem('ca_policies', JSON.stringify(all));
     policyEditing = false;
     renderPolicies();
     showToast(L('Original policy restored.', 'تمت استعادة السياسة الأصلية.'), 'success');
@@ -4452,6 +4170,7 @@ function clearCheckoutErrors() {
 let pendingCheckoutOrder = null;
 
 function openOrderCheckout(title, price, type, appliance = 'ac') {
+    if (!inSection({appliance})) return;
     if (!state.currentUser) {
         showToast(state.currentLang === 'ar' ? 'يرجى تسجيل الدخول أولاً!' : 'Please login to place an order!', 'error');
         openAuthModal();
@@ -4881,7 +4600,7 @@ function renderOrderTaskBadgeBase(orderId) {
     if (task.status === 'Done') {
         const at = task.completedAt || task.completedDate;
         const canReturn = state.currentUser && (isTopAdmin(state.currentUser.role) || state.currentUser.role === 'hr');
-        const technicianUsers = state.users.filter(u => isPlainTechnician(u) || u.username === task.assignedTo);
+    const technicianUsers = state.users.filter(isPlainTechnician);
         // One control: pick which technician it goes back to (defaults to
         // whoever did it), then Return — replaces the old plain "Return to
         // technician" button, which could only send it back to the same person.
@@ -4931,15 +4650,16 @@ function returnTaskToTechnician(taskId, newAssignee) {
         showToast(L('Only the head admin or Customer Services can return tasks.', 'المسؤول الرئيسي أو خدمة العملاء فقط يمكنهم إعادة المهام.'), 'error');
         return;
     }
-    state.allTasks = JSON.parse(localStorage.getItem('ca_tasks')) || state.allTasks;
-    state.allOrders = JSON.parse(localStorage.getItem('ca_orders')) || state.allOrders;
+    state.allTasks = JSON.parse(appStorage.getItem('ca_tasks')) || state.allTasks;
+    state.allOrders = JSON.parse(appStorage.getItem('ca_orders')) || state.allOrders;
     const task = state.tasks.find(t => t.id === taskId);
-    if (!task || task.status !== 'Done') return;
+    if (!task || !inSection(task) || task.status !== 'Done') return;
 
     const validTech = newAssignee && state.users.some(u => u.username === newAssignee && isPlainTechnician(u));
     if (newAssignee && !validTech) return;
     if (validTech) { task.assignedTo = newAssignee; task.assignedBy = makeAssignerInfo(); }
-
+    if (!isValidAssignee(task.assignedTo,false)) { task.assignedTo = ''; task.assignedBy = null; }
+    if (!isValidAssignee(task.assistantTo,true)) { task.assistantTo = ''; task.assistantBy = null; }
     task.status = 'Open';
     task.completedAt = null;
     task.completedDate = null;
@@ -5109,7 +4829,7 @@ function renderReviewsPage() {
 
 // Every rating customers have left, newest first.
 function getAllRatings() {
-    state.allOrders = JSON.parse(localStorage.getItem('ca_orders')) || state.allOrders;
+    state.allOrders = JSON.parse(appStorage.getItem('ca_orders')) || state.allOrders;
     return state.orders
         .filter(o => o.customerFeedback && !o.customerFeedback.hidden && typeof o.customerFeedback.rating === 'number')
         .map(o => ({
@@ -5209,7 +4929,7 @@ function removeRating(orderId) {
     }
     if (!confirm(L('Delete this rating? This cannot be undone.', 'حذف هذا التقييم؟ لا يمكن التراجع عن هذا الإجراء.'))) return;
 
-    state.allOrders = JSON.parse(localStorage.getItem('ca_orders')) || state.allOrders;
+    state.allOrders = JSON.parse(appStorage.getItem('ca_orders')) || state.allOrders;
     const order = state.orders.find(o => o.id === orderId);
     if (order && order.customerFeedback) {
         // Soft delete: hidden from the public Ratings page, kept on the order
@@ -5301,7 +5021,7 @@ function renderAboutVideos() {
     ` : '';
 
     const cards = videos.map(v => {
-        const embed = getVideoEmbed(v.url);
+        const embed = getVideoEmbed(mediaSrc(v.url));
         let player;
         if (!embed) {
             player = `<div class="w-full h-full flex items-center justify-center text-xs text-slate-400 p-4 text-center">${L('This link can’t be embedded.', 'لا يمكن تضمين هذا الرابط.')}</div>`;
@@ -5315,7 +5035,7 @@ function renderAboutVideos() {
         } else {
             player = `<iframe src="${escapeHtml(embed.src)}" title="${escapeHtml(v.title)}" class="w-full h-full" loading="lazy" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" allowfullscreen referrerpolicy="strict-origin-when-cross-origin"></iframe>`;
         }
-        const safeUrl = /^https?:\/\//i.test(v.url) ? escapeHtml(v.url) : '';
+        const safeUrl = /^https?:\/\//i.test(v.url) ? escapeHtml(mediaSrc(v.url)) : '';
         return `
             <div class="rounded-2xl border border-slate-200 dark:border-slate-800 overflow-hidden bg-slate-50 dark:bg-slate-800/40">
                 <div class="aspect-video bg-black" id="videoPlayer-${v.id}">${player}</div>
@@ -5442,8 +5162,8 @@ async function handleAddVideoSubmit(e) {
         if (typeof supabaseClient !== 'undefined' && supabaseClient && cloud && cloud.ready && file.size <= 50 * 1024 * 1024) {
             const ext = ((file.name.match(/\.(\w+)$/) || [])[1] || 'mp4').toLowerCase();
             const path = `videos/${Date.now()}-${Math.random().toString(36).slice(2, 8)}.${ext}`;
-            const { error } = await supabaseClient.storage.from(CLOUD_BUCKET).upload(path, file, { contentType: file.type || 'video/mp4', upsert: true });
-            if (!error) url = supabaseClient.storage.from(CLOUD_BUCKET).getPublicUrl(path).data.publicUrl;
+            const { error } = await supabaseClient.storage.from(CLOUD_BUCKET).upload(path, file, { contentType: file.type || 'video/mp4', upsert: false });
+            if (!error) { url = mediaPrefix + path; await prepareMedia({ca_about_videos:[{url}]}); }
         }
     } catch (err) { /* fall back to this device */ }
 
@@ -5461,21 +5181,7 @@ async function handleAddVideoSubmit(e) {
 
     state.aboutVideos = loadAboutVideos();
     state.aboutVideos.push({ id, title, url, addedBy: state.currentUser.username, addedAt: new Date().toISOString() });
-    let saved = false;
-    try { saveState(); saved = true; } catch (err) { /* browser storage is full */ }
-    if (!saved) {
-        // Not the video's fault (it is only a link): other photos fill the browser. Move them to the cloud and retry.
-        showToast(L('Browser storage is full -- moving images to the cloud...', 'ذاكرة المتصفح ممتلئة -- جارٍ نقل الصور إلى السحابة...'), 'info', 5000);
-        try { await freeBrowserStorage(); saveState(); saved = true; } catch (err) { /* still full */ }
-    }
-    if (!saved) {
-        state.aboutVideos.pop();
-        const u = describeStorageUsage();
-        showToast(L(`Browser storage is full (${(u.total / 1048576).toFixed(1)} MB used: ${u.top}). The video itself is not the problem -- large images are. Check the cloud connection and try again.`,
-            `ذاكرة المتصفح ممتلئة (${(u.total / 1048576).toFixed(1)} ميجابايت: ${u.top}). المشكلة ليست في الفيديو بل في الصور الكبيرة. تأكد من اتصال السحابة وحاول مرة أخرى.`), 'error', 10000);
-        if (btn) { btn.disabled = false; btn.classList.remove('opacity-60'); }
-        return;
-    }
+    saveState();
     pendingAboutVideoFile = null;
     showToast(url.startsWith('idb:')
         ? L('Video added (saved on this device).', 'تمت إضافة الفيديو (محفوظ على هذا الجهاز).')
@@ -5502,7 +5208,7 @@ const DEFAULT_CONTACT = { email: 'support@coolingart.com', phone: '+20 100 123 4
 
 function loadContactInfo() {
     try {
-        const stored = JSON.parse(localStorage.getItem('ca_contact'));
+        const stored = JSON.parse(appStorage.getItem('ca_contact'));
         if (stored && typeof stored === 'object') return { ...DEFAULT_CONTACT, ...stored };
     } catch (e) { /* use defaults */ }
     return { ...DEFAULT_CONTACT };
@@ -5576,7 +5282,7 @@ function handleContactEditSubmit(e) {
         showToast(L('Please enter valid phone numbers.', 'يرجى إدخال أرقام هاتف صحيحة.'), 'error');
         return;
     }
-    localStorage.setItem('ca_contact', JSON.stringify({ email, phone, whatsapp }));
+    appStorage.setItem('ca_contact', JSON.stringify({ email, phone, whatsapp }));
     showToast(L('Contact details updated.', 'تم تحديث بيانات التواصل.'), 'success');
     document.activeElement && document.activeElement.blur();
     renderContactPage();
@@ -5845,8 +5551,8 @@ function buildTaskRow(task, technicianUsers, canManageTasks) {
     const loc = getTaskLocation(task);
     const waitingSince = getTaskWaitingSince(task);
     // Two lists: Assign Technician and Assign Assistant (both get the task).
-    const techOptions = technicianUsers.filter(u => isPlainTechnician(u) || u.username === task.assignedTo);
-    const assistantOptions = technicianUsers.filter(u => isAssistantUser(u) || u.username === task.assistantTo);
+    const techOptions = technicianUsers.filter(isPlainTechnician);
+    const assistantOptions = technicianUsers.filter(isAssistantUser);
     const assignSelect = (kind, list, current, placeholder, warn) => `
         <select onchange="reassignTask('${task.id}', this.value, '${kind}')" style="text-align-last:center" class="block w-full text-center bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg px-2 py-1.5 text-xs ${warn}">
             ${current ? '' : `<option value="" disabled selected>-- ${placeholder} --</option>`}
@@ -6366,9 +6072,9 @@ function renderRevenueCalendar() {
 }
 
 function renderAdminDashboard() {
-    state.users = JSON.parse(localStorage.getItem('ca_users')) || state.users;
-    state.allOrders = JSON.parse(localStorage.getItem('ca_orders')) || state.allOrders;
-    state.allTasks = JSON.parse(localStorage.getItem('ca_tasks')) || state.allTasks;
+    state.users = JSON.parse(appStorage.getItem('ca_users')) || state.users;
+    state.allOrders = JSON.parse(appStorage.getItem('ca_orders')) || state.allOrders;
+    state.allTasks = JSON.parse(appStorage.getItem('ca_tasks')) || state.allTasks;
 
     if (!state.currentUser || !isStaffRole(state.currentUser.role)) return;
     refreshApplianceFilter('taskAppliance');
@@ -6378,7 +6084,6 @@ function renderAdminDashboard() {
     const isRealHead = isTopAdmin(state.currentUser.role);
     const isHR = state.currentUser.role === 'hr';
     const isTechnician = state.currentUser.role === 'technician';
-    if (isHeadAdmin && !nonAcView() && purgeOrphans()) saveState();
     const canManageTasks = isHeadAdmin || isHR;
     const technicianUsers = state.users.filter(user => user.role === 'technician');
     renderDashboardChrome(canManageTasks, isTechnician, isHeadAdmin);
@@ -6388,7 +6093,7 @@ function renderAdminDashboard() {
     const grid = document.getElementById('adminAnalyticsGrid');
     if (isHeadAdmin) {
         grid.classList.remove('hidden');
-        const totalRev = Math.max(0, getAllRevenue() - (nonAcView() ? 0 : state.revenueResetBaseline));
+        const totalRev = Math.max(0, getAllRevenue() - state.revenueResetBaseline);
 
         grid.innerHTML = `
             <div role="link" tabindex="0" aria-label="${L('View approved payments', 'عرض المدفوعات المعتمدة')}"
@@ -6399,14 +6104,14 @@ function renderAdminDashboard() {
                         <span class="dash-icon bg-sky-100 dark:bg-sky-950 text-sky-500"><i class="fa-solid fa-sack-dollar"></i></span>
                         <span class="text-xs font-bold text-slate-400 uppercase tracking-wide">${L('Approved Revenue', 'الإيرادات المعتمدة')}</span>
                     </div>
-                    <button type="button" ${nonAcView() ? 'hidden' : ''} onclick="event.stopPropagation();confirmResetTotalRevenue()" class="text-[10px] font-extrabold uppercase tracking-wider px-2.5 py-1 rounded-lg bg-amber-100 text-amber-700 hover:bg-amber-200 transition">Reset</button>
+                    <button type="button" onclick="event.stopPropagation();confirmResetTotalRevenue()" class="text-[10px] font-extrabold uppercase tracking-wider px-2.5 py-1 rounded-lg bg-amber-100 text-amber-700 hover:bg-amber-200 transition">Reset</button>
                 </div>
                 <h3 class="text-3xl font-extrabold text-sky-600 dark:text-sky-400">${totalRev.toLocaleString()} <span class="text-sm font-bold text-slate-400">EGP</span></h3>
                 <div class="flex flex-wrap gap-2 pt-1">
                     <span class="text-[10px] font-bold px-2.5 py-1 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400">${L('Arabi customers', 'عملاء عربي')}: ${getArabiCollectedAmount().toLocaleString()} EGP</span>
                     <span class="text-[10px] font-bold px-2.5 py-1 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400">${L('Imported customers', 'العملاء المستوردين')}: ${getSheetCollectedAmount().toLocaleString()} EGP</span>
                 </div>
-                ${!nonAcView() && state.revenueResetBaseline ? `<p class="text-[10px] text-slate-400">${L('Revenue counted since the last reset.', 'الإيرادات محسوبة منذ آخر إعادة ضبط.')}</p>` : ''}
+                ${state.revenueResetBaseline ? `<p class="text-[10px] text-slate-400">${L('Revenue counted since the last reset.', 'الإيرادات محسوبة منذ آخر إعادة ضبط.')}</p>` : ''}
                 <p class="text-[10px] font-bold text-slate-400"><i class="fa-solid fa-arrow-up-right-from-square me-1"></i>${L('Approved payments only · Open Payments', 'المدفوعات المعتمدة فقط · فتح المدفوعات')}</p>
             </div>
             <div role="link" tabindex="0" aria-label="${L('Open customer files', 'فتح ملفات العملاء')}"
@@ -6499,8 +6204,7 @@ function renderAdminDashboard() {
         const selectedUser = filterSelect ? filterSelect.value : 'all';
 
         if (filterSelect) {
-            const visibleCustomers = nonAcView() ? new Set(customerOrders.map(o => o.username)) : null;
-            const userList = state.users.filter(u => !isStaffRole(u.role) && (!visibleCustomers || visibleCustomers.has(u.username))).map(u => u.username);
+            const userList = state.users.filter(u => u.role === 'customer').map(u => u.username);
 
             let optionsHtml = `<option value="all" ${selectedUser === 'all' ? 'selected' : ''}>${L('All Customers','كل العملاء')}</option>`;
             userList.forEach(uname => {
@@ -6570,7 +6274,7 @@ function renderAdminDashboard() {
     }
 
     // Admin-only: the reset-data card
-    renderDataResetSection(isHeadAdmin && !nonAcView());
+    renderDataResetSection(isHeadAdmin);
 
     // Team Accounts + Labor Dashboard now live on the Who Are We page (kept up to date from here too)
     renderManagePanel();
@@ -6642,7 +6346,7 @@ function renderAdminDashboard() {
 //  - uploading the same sheet again only adds the rows that are not in a folder's history yet
 function loadCustomerFolders() {
     try {
-        const stored = JSON.parse(localStorage.getItem('ca_customer_folders'));
+        const stored = JSON.parse(appStorage.getItem('ca_customer_folders'));
         if (Array.isArray(stored)) return stored.filter(f => f && f.id);
     } catch (e) { /* start empty */ }
     return [];
@@ -6885,13 +6589,13 @@ function intakeFolderKey(r) {
 const IMPORT_LEDGER_KEY = 'ca_import_ledger';
 function loadImportLedger() {
     try {
-        const stored = JSON.parse(localStorage.getItem(IMPORT_LEDGER_KEY));
+        const stored = JSON.parse(appStorage.getItem(IMPORT_LEDGER_KEY));
         if (Array.isArray(stored)) return stored.filter(i => i && typeof i.id === 'string');
     } catch (e) { /* nothing saved yet */ }
     return [];
 }
 function saveImportLedger(items) {
-    localStorage.setItem(IMPORT_LEDGER_KEY, JSON.stringify(items));
+    appStorage.setItem(IMPORT_LEDGER_KEY, JSON.stringify(items));
 }
 
 // ---- One shared "already known" check for BOTH Excel imports (Arabi page + Customer Log) ----
@@ -6985,7 +6689,7 @@ function handleCustomerSheet(input) {
 function importCustomerRows(rows, fileName) {
     // Work on the latest data: another device may have imported a moment ago
     state.customerFolders = loadCustomerFolders();
-    state.allTasks = JSON.parse(localStorage.getItem('ca_tasks')) || state.allTasks;
+    state.allTasks = JSON.parse(appStorage.getItem('ca_tasks')) || state.allTasks;
 
     const knownRows = new Set();
     state.customerFolders.forEach(f => (f.history || []).forEach(h => { if (h.rowKey) knownRows.add(h.rowKey); }));
@@ -7001,7 +6705,7 @@ function importCustomerRows(rows, fileName) {
     const newTasks = [];
 
     rows.forEach(r => {
-        if (nonAcView() && !isNonAcAppliance(r)) return;
+        if (!inSection(r)) return;
         if (!r.issue || !(r.name || r.phone)) { result.invalid++; return; }
         const rowKey = intakeRowKey(r);
         const asRow = { orderId: r.orderId, name: r.name, address: r.address, fix: r.issue, appliance: applianceOf(r) };
@@ -7103,11 +6807,10 @@ function openCustomerFolder(id) {
 }
 
 function deleteCustomerFolder(id) {
-    if (nonAcView()) return;
     if (!state.currentUser || !isTopAdmin(state.currentUser.role)) return;
     if (!confirm(L('Delete this customer folder, its history and its tasks?', 'حذف ملف العميل وسجله ومهامه؟'))) return;
     state.customerFolders = loadCustomerFolders().filter(f => f.id !== id);
-    state.allTasks = (JSON.parse(localStorage.getItem('ca_tasks')) || state.allTasks).filter(t => t.folderId !== id);
+    state.allTasks = (JSON.parse(appStorage.getItem('ca_tasks')) || state.allTasks).filter(t => t.folderId !== id);
     expandedCustomerFolders.delete(id);
     saveState();
     renderCustomerFolders();
@@ -7128,7 +6831,6 @@ function buildFolderEvents(folder, tasks, profile) {
         return u ? (u.name || u.username) : '@' + username;
     };
     (folder.history || []).forEach(h => {
-        if (nonAcView() && !tasks.some(t => t.id === h.taskId)) return;
         events.push({
             icon: 'fa-circle-exclamation', tone: 'bg-amber-100 text-amber-600 dark:bg-amber-950 dark:text-amber-400',
             label: `${L('Issue', 'العطل')}: ${cleanArabicText(h.issue)}`,
@@ -7254,7 +6956,6 @@ function insuranceChipHtml(folder) {
 // ---- Actions ----
 // Always works on the latest saved folders (another device may have just changed them).
 function insMutate(folderId, fn) {
-    if (nonAcView()) return;
     if (!canImportCustomers()) return false;
     state.customerFolders = loadCustomerFolders();
     const f = state.customerFolders.find(x => x.id === folderId);
@@ -7364,7 +7065,6 @@ function insShortDate(v) {
     return m ? new Date(+m[1], +m[2] - 1, +m[3]).toLocaleDateString(insLocale(), { day: 'numeric', month: 'short' }) : '';
 }
 function insFolders() {
-    if (nonAcView()) return [];
     state.customerFolders = loadCustomerFolders();
     return state.customerFolders.filter(folderVisibleToViewer);
 }
@@ -7421,8 +7121,8 @@ function renderInsurancePage() {
             </div>
         </div>`;
     }
-    state.allTasks = JSON.parse(localStorage.getItem('ca_tasks')) || state.allTasks;
-    state.users = JSON.parse(localStorage.getItem('ca_users')) || state.users;
+    state.allTasks = JSON.parse(appStorage.getItem('ca_tasks')) || state.allTasks;
+    state.users = JSON.parse(appStorage.getItem('ca_users')) || state.users;
     syncCustomerLogSources();
     insRenderAll();
 }
@@ -7904,7 +7604,7 @@ function approveInsurance(orderId) {
         showToast(L('Only the admin or Customer Services can accept insurance payments.', 'يسمح للمسؤول أو خدمة العملاء فقط بقبول مدفوعات التأمين.'), 'error');
         return;
     }
-    state.allOrders = JSON.parse(localStorage.getItem('ca_orders')) || state.allOrders;
+    state.allOrders = JSON.parse(appStorage.getItem('ca_orders')) || state.allOrders;
     const o = state.orders.find(x => x.id === orderId && x.type === 'Insurance');
     if (!o || o.status !== 'Pending') { renderAdminDashboard(); return; }
     if (state.currentUser.role === 'hr' && !window.confirm(L(
@@ -7937,7 +7637,7 @@ function rejectInsurance(orderId) {
         showToast(L('Only the admin or Customer Services can reject insurance payments.', 'يسمح للمسؤول أو خدمة العملاء فقط برفض مدفوعات التأمين.'), 'error');
         return;
     }
-    state.allOrders = JSON.parse(localStorage.getItem('ca_orders')) || state.allOrders;
+    state.allOrders = JSON.parse(appStorage.getItem('ca_orders')) || state.allOrders;
     const o = state.orders.find(x => x.id === orderId && x.type === 'Insurance');
     if (!o || o.status !== 'Pending') { renderAdminDashboard(); return; }
     if (!window.confirm(L(`Reject this insurance payment from @${o.username}?`, `رفض دفعة التأمين من @${o.username}؟`))) return;
@@ -7973,15 +7673,14 @@ function renderDataResetSection(isAdmin) {
 }
 
 function openDataResetModal() {
-    if (nonAcView()) return;
     if (!state.currentUser || !isTopAdmin(state.currentUser.role)) {
         showToast(L('Only the admin can reset dashboard data.', 'المسؤول فقط يمكنه إعادة ضبط بيانات لوحة التحكم.'), 'error');
         return;
     }
     const modal = document.getElementById('dataResetModal');
     if (!modal) return;
-    state.allOrders = JSON.parse(localStorage.getItem('ca_orders')) || state.allOrders;
-    state.allTasks = JSON.parse(localStorage.getItem('ca_tasks')) || state.allTasks;
+    state.allOrders = JSON.parse(appStorage.getItem('ca_orders')) || state.allOrders;
+    state.allTasks = JSON.parse(appStorage.getItem('ca_tasks')) || state.allTasks;
     const opt = (id, title, sub) => `
         <label class="flex items-start gap-3 p-3 rounded-xl border border-slate-200 dark:border-slate-700 cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-800/50">
             <input type="checkbox" id="${id}" class="mt-1 accent-red-600">
@@ -8017,7 +7716,6 @@ function closeDataResetModal() {
 }
 
 function executeDataReset() {
-    if (nonAcView()) return;
     if (!state.currentUser || !isTopAdmin(state.currentUser.role)) {
         showToast(L('Only the admin can reset dashboard data.', 'المسؤول فقط يمكنه إعادة ضبط بيانات لوحة التحكم.'), 'error');
         return;
@@ -8035,8 +7733,8 @@ function executeDataReset() {
         if (input) input.focus();
         return;
     }
-    state.allOrders = JSON.parse(localStorage.getItem('ca_orders')) || state.allOrders;
-    state.allTasks = JSON.parse(localStorage.getItem('ca_tasks')) || state.allTasks;
+    state.allOrders = JSON.parse(appStorage.getItem('ca_orders')) || state.allOrders;
+    state.allTasks = JSON.parse(appStorage.getItem('ca_tasks')) || state.allTasks;
     if (doOrders) {
         state.allOrders = [];
         state.allTasks = state.allTasks.filter(t => !t.orderId);
@@ -8278,9 +7976,9 @@ function renderPaymentsPage() {
     const body = document.getElementById('paymentsPageBody');
     if (!body) return;
     if (!canAcceptPayments()) { body.innerHTML = ''; return; }
-    state.allOrders = JSON.parse(localStorage.getItem('ca_orders')) || state.allOrders;
-    state.allTasks = JSON.parse(localStorage.getItem('ca_tasks')) || state.allTasks;
-    state.users = JSON.parse(localStorage.getItem('ca_users')) || state.users;
+    state.allOrders = JSON.parse(appStorage.getItem('ca_orders')) || state.allOrders;
+    state.allTasks = JSON.parse(appStorage.getItem('ca_tasks')) || state.allTasks;
+    state.users = JSON.parse(appStorage.getItem('ca_users')) || state.users;
     const today = getLocalDateString();
     const all = getPaymentItems();
     const todayOnly = paymentsFilter === 'today';
@@ -8443,8 +8141,8 @@ function decidePayment(kind, id, decision) {
         return;
     }
     if (kind === 'insurance') { decision === 'approved' ? approveInsurance(id) : rejectInsurance(id); return; }
-    state.allOrders = JSON.parse(localStorage.getItem('ca_orders')) || state.allOrders;
-    state.allTasks = JSON.parse(localStorage.getItem('ca_tasks')) || state.allTasks;
+    state.allOrders = JSON.parse(appStorage.getItem('ca_orders')) || state.allOrders;
+    state.allTasks = JSON.parse(appStorage.getItem('ca_tasks')) || state.allTasks;
     const item = kind === 'fix' ? state.tasks.find(t => t.id === id) : state.orders.find(o => o.id === id);
     if (!item || item.paymentStatus !== 'pending') { renderPaymentsPage(); return; }
     if (decision === 'approved' && state.currentUser.role === 'hr' && !window.confirm(L(
@@ -8469,7 +8167,7 @@ function buildIntakeFolderHtml(folder) {
     const profile = findProfileForFolder(folder);
     const origins = folderOrigins(folder);
     const chip = (text, cls) => `<span class="text-[10px] font-bold px-2 py-0.5 rounded-full ${cls}">${text}</span>`;
-    const isAdmin = state.currentUser && isTopAdmin(state.currentUser.role) && !nonAcView();
+    const isAdmin = state.currentUser && isTopAdmin(state.currentUser.role);
     return `
     <tr id="folder-${folder.id}" class="hover:bg-slate-50 dark:hover:bg-slate-800/40">
         <td class="px-3 py-2"><span dir="auto" class="font-bold text-slate-800 dark:text-slate-100">${escapeHtml(folder.name || folder.phone || '—')}</span>${profile ? `<span class="block text-[10px] font-bold text-emerald-500">@${escapeHtml(profile.username)}</span>` : ''}</td>
@@ -8493,8 +8191,8 @@ function renderCustomerFolders() {
     if (!allowed) return;
 
     state.customerFolders = loadCustomerFolders();
-    state.allTasks = JSON.parse(localStorage.getItem('ca_tasks')) || state.allTasks;
-    state.users = JSON.parse(localStorage.getItem('ca_users')) || state.users;
+    state.allTasks = JSON.parse(appStorage.getItem('ca_tasks')) || state.allTasks;
+    state.users = JSON.parse(appStorage.getItem('ca_users')) || state.users;
     syncCustomerLogSources();
 
     const head = document.getElementById('customerIntakeHead');
@@ -8538,15 +8236,7 @@ function renderCustomerFolders() {
     const termNoZero = termDigits.replace(/^0+/, ''); // 010658... also finds +2010658... and 10658...
 
     const lastActivity = f => Math.max(new Date(f.createdAt || 0).getTime(), ...(f.history || []).map(h => new Date(h.at || 0).getTime()));
-    // Filter a copy so a mixed customer keeps their AC history in storage.
-    let displayedFolders = state.customerFolders;
-    if (nonAcView()) {
-        const taskIds = new Set(state.tasks.map(t => t.id));
-        const folderIds = new Set(state.tasks.map(t => t.folderId).filter(Boolean));
-        const accounts = new Set(state.orders.map(o => o.username).filter(Boolean));
-        displayedFolders = displayedFolders.filter(f => folderIds.has(f.id) || accounts.has(findProfileForFolder(f)?.username))
-            .map(f => ({ ...f, insurance: null, history: (f.history || []).filter(h => taskIds.has(h.taskId)) }));
-    }
+    const displayedFolders = state.customerFolders;
     const tabsBox = document.getElementById('folderSourceTabs');
     if (tabsBox) {
         const countOf = k => displayedFolders.filter(f => folderVisibleToViewer(f) && (k === 'all' || folderOrigins(f)[k])).length;
@@ -8691,8 +8381,8 @@ async function handleArabiFile(input) {
         showToast(L('That file is not a valid Excel/CSV sheet.', 'هذا الملف ليس ملف إكسل أو CSV صالحاً.'), 'error');
         return;
     }
-    state.allTasks = JSON.parse(localStorage.getItem('ca_tasks')) || state.allTasks;
-    state.allOrders = JSON.parse(localStorage.getItem('ca_orders')) || state.allOrders;
+    state.allTasks = JSON.parse(appStorage.getItem('ca_tasks')) || state.allTasks;
+    state.allOrders = JSON.parse(appStorage.getItem('ca_orders')) || state.allOrders;
     const existing = new Set(state.tasks.filter(t => t.source === 'arabi' && !t.parentTaskId).map(arabiTaskKey));
     const existingOrders = new Set(state.orders.map(o => normalizeIntakeText(o.id || '')));
     // Re-uploaded exports of legacy Arabi jobs contain their generated task ID.
@@ -8709,7 +8399,7 @@ async function handleArabiFile(input) {
     const created = [];
 
     parsed.forEach((r, i) => {
-        if (nonAcView() && !isNonAcAppliance(r)) return;
+        if (!inSection(r)) return;
         if (!r.fix || !(r.name || r.address)) { invalid++; return; }
         const key = arabiKey(r);
         // The combined Excel export also includes regular customer orders. Never
@@ -8813,8 +8503,8 @@ function withoutClearedArabi(key, rows) {
 
 function removeArabiJobs(rootId) {
     if (!canUseArabi()) return;
-    const tasks = JSON.parse(localStorage.getItem('ca_tasks')) || state.allTasks;
-    const selected = tasks.filter(t => (!nonAcView() || isNonAcAppliance(t)) && t.source === 'arabi' && (!rootId || t.id === rootId));
+    const tasks = JSON.parse(appStorage.getItem('ca_tasks')) || state.allTasks;
+    const selected = tasks.filter(t => inSection(t) && t.source === 'arabi' && (!rootId || t.id === rootId));
     if (!selected.length) return;
     const ids = new Set(selected.map(t => t.id));
     includeArabiHandoffs(tasks, ids);
@@ -8825,8 +8515,8 @@ function removeArabiJobs(rootId) {
     saveImportLedger([...ledger.values()]);
     state.allTasks = withoutClearedArabi('ca_tasks', tasks);
     state.customerFolders = withoutClearedArabi('ca_customer_folders', loadCustomerFolders());
-    localStorage.setItem('ca_tasks', JSON.stringify(state.allTasks));
-    localStorage.setItem('ca_customer_folders', JSON.stringify(state.customerFolders));
+    appStorage.setItem('ca_tasks', JSON.stringify(state.allTasks));
+    appStorage.setItem('ca_customer_folders', JSON.stringify(state.customerFolders));
     arabiLastResult = null;
     if (!rootId) { arabiQuery = ''; arabiFilter = 'all'; arabiStatus = 'all'; arabiPage = 0; }
     renderArabiPage();
@@ -8851,7 +8541,7 @@ let arabiFilter = 'all';
 function renderArabiPage() {
     const box = document.getElementById('arabiPageBody');
     if (!box) return;
-    state.allTasks = JSON.parse(localStorage.getItem('ca_tasks')) || state.allTasks;
+    state.allTasks = JSON.parse(appStorage.getItem('ca_tasks')) || state.allTasks;
     dedupeArabiTasks();
     if (!availableAppliances().includes(arabiFilter)) arabiFilter = 'all';
     const rows = getArabiTasks();
@@ -8996,13 +8686,13 @@ const locShare = { watchId: null, user: null, lastWriteAt: 0, lastPos: null, sta
 
 function readLiveLocations() {
     try {
-        const list = JSON.parse(localStorage.getItem(LIVE_LOCATIONS_KEY));
+        const list = JSON.parse(appStorage.getItem(LIVE_LOCATIONS_KEY));
         return Array.isArray(list) ? list.filter(l => l && l.id) : [];
     } catch (e) { return []; }
 }
 
 function writeLiveLocations(list) {
-    localStorage.setItem(LIVE_LOCATIONS_KEY, JSON.stringify(list));
+    appStorage.setItem(LIVE_LOCATIONS_KEY, JSON.stringify(list));
 }
 
 function distanceKm(a, b) {
@@ -9023,7 +8713,7 @@ function formatAgo(iso) {
 
 // Location sharing can no longer be paused: it is on for the whole session until the technician logs out.
 function isLocationSharingPaused(username) {
-    try { localStorage.removeItem('ca_share_loc_off_' + username); } catch (e) {}
+    try { appStorage.removeItem('ca_share_loc_off_' + username); } catch (e) {}
     return false;
 }
 
@@ -9376,7 +9066,8 @@ setInterval(() => { if (typeof refreshLiveMap === 'function') refreshLiveMap(); 
 
 // ================= SERVICE AREAS MANAGER (head admin & admin) =================
 function canManageAreas() {
-    return !!state.currentUser && (isTopAdmin(state.currentUser.role) || state.currentUser.role === 'admin');
+    return !!state.currentUser && isTopAdmin(state.currentUser.role);
+
 }
 
 function renderAreasManager() {
@@ -9629,7 +9320,7 @@ window.closeOrderDetailsModal = closeOrderDetailsModal;
     }
 
     function techNoteImgHtml(src, cls) {
-        return `<img src="${escapeHtml(src)}" class="${cls}" alt="" loading="lazy" onclick="openNoteImage(this.src)" onerror="this.onerror=null;this.src=PHOTO_UNAVAILABLE_IMG">`;
+        return `<img src="${escapeHtml(mediaSrc(src))}" class="${cls}" alt="" loading="lazy" onclick="openNoteImage(this.src)" onerror="this.onerror=null;this.src=PHOTO_UNAVAILABLE_IMG">`;
     }
 
     // Tap a note photo to see it full size
@@ -9730,12 +9421,7 @@ window.closeOrderDetailsModal = closeOrderDetailsModal;
         if (typeof supabaseClient === 'undefined' || !supabaseClient) return;
         try {
             const blob = await (await fetch(full)).blob();
-            const path = `notes/${encodeURIComponent(taskId)}-${Date.now()}.jpg`;
-            const { error } = await supabaseClient.storage.from(CLOUD_BUCKET).upload(path, blob, { contentType: blob.type || 'image/jpeg', upsert: false });
-            if (error) throw error;
-            const url = supabaseClient.storage.from(CLOUD_BUCKET).getPublicUrl(path).data.publicUrl;
-            const check = await fetch(url, { method: 'GET', cache: 'no-store' });
-            if (!check.ok || !String(check.headers.get('content-type') || '').startsWith('image/')) throw new Error('Uploaded image is not publicly readable');
+            const url = await uploadJobImage(blob);
             const task = state.tasks.find(t => t.id === taskId);
             if (!task) return;
             const note = getTechNote(task);
@@ -9901,7 +9587,7 @@ function plateCanvas(img, rect) {
 async function loadPlateImage(src) {
     const img = new Image();
     img.crossOrigin = 'anonymous';
-    img.src = src;
+    img.src = mediaSrc(src);
     await img.decode();
     return img;
 }
@@ -10190,7 +9876,7 @@ function savePlate(task, slot, values, manual) {
         record[field.time] = Math.max(Date.now(), (record[field.time] || 0) + 1);
     }
     task.repairSerials[slot] = record;
-    try { localStorage.setItem('ca_tasks', JSON.stringify(state.allTasks)); }
+    try { appStorage.setItem('ca_tasks', JSON.stringify(state.allTasks)); }
     catch {
         task.repairSerials[slot] = old;
         showToast(L('Could not save the reading. Please retry.', 'تعذر حفظ البيانات. حاول مرة أخرى.'), 'error');
@@ -10270,7 +9956,7 @@ function scanPlate(id, slot, image, enhance = false, onlyMissing = false) {
     const PHOTO_PENDING_IMG = 'data:image/svg+xml;utf8,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 140"><rect width="200" height="140" fill="#1e293b"/><g fill="none" stroke="#64748b" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"><rect x="62" y="44" width="76" height="52" rx="8"/><circle cx="100" cy="70" r="14"/></g><text x="100" y="122" font-size="11" text-anchor="middle" fill="#94a3b8" font-family="sans-serif">Waiting for upload...</text></svg>');
     const PHOTO_UNAVAILABLE_IMG = 'data:image/svg+xml;utf8,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 140"><rect width="200" height="140" fill="#7f1d1d"/><text x="100" y="64" font-size="13" text-anchor="middle" fill="white" font-family="sans-serif">Photo unavailable</text><text x="100" y="84" font-size="11" text-anchor="middle" fill="white" font-family="sans-serif">Ask technician to retry</text></svg>');
 
-    function repairPhotoDbKey(taskId, slot) { return `${taskId}::${slot}`; }
+    function repairPhotoDbKey(taskId, slot) { return [state.currentUser?.id, cloud.section, taskId, slot].join('::'); }
     function repairPhotoImgId(taskId, slot) { return `rp-img-${taskId}-${slot}`; }
     function getCachedRepairPhoto(taskId, slot) { return repairPhotoCache[repairPhotoDbKey(taskId, slot)]; }
 
@@ -10316,7 +10002,7 @@ function scanPlate(id, slot, image, enhance = false, onlyMissing = false) {
     function repairPhotoImgHtml(taskId, slot, cls, rawValue) {
         if (typeof rawValue === 'string' && /^https?:\/\//i.test(rawValue)) {
             // Uploaded to cloud storage: every device (admin dashboard included) can show it.
-            return `<img id="${repairPhotoImgId(taskId, slot)}" src="${escapeHtml(rawValue)}" class="${cls}" alt="Repair photo" loading="lazy" onerror="this.onerror=null;this.src=PHOTO_UNAVAILABLE_IMG">`;
+            return `<img id="${repairPhotoImgId(taskId, slot)}" src="${escapeHtml(mediaSrc(rawValue))}" class="${cls}" alt="Repair photo" loading="lazy" onerror="this.onerror=null;this.src=PHOTO_UNAVAILABLE_IMG">`;
         }
         if (typeof rawValue === 'string' && rawValue.startsWith('data:')) {
             // Old format from before repair photos moved to IndexedDB — the
@@ -10579,22 +10265,11 @@ function scanPlate(id, slot, image, enhance = false, onlyMissing = false) {
         }
     }
 
-    // Public links only work if the Storage bucket is public and the authenticated
-    // technician has INSERT permission. Check readability before publishing the URL.
     async function uploadRepairPhotoToCloud(taskId, slot, dataUrl, captured) {
         if (!supabaseClient) return false;
         try {
             const blob = await (await fetch(dataUrl)).blob();
-            const path = `repair/${encodeURIComponent(taskId)}-${slot}-${Date.now()}.jpg`;
-            const { error } = await supabaseClient.storage.from(CLOUD_BUCKET).upload(path, blob,
-                { contentType: blob.type || 'image/jpeg', upsert: false });
-            if (error) throw error;
-            const url = supabaseClient.storage.from(CLOUD_BUCKET).getPublicUrl(path).data.publicUrl;
-            // getPublicUrl() constructs a URL but doesn't test bucket read access.
-            const check = await fetch(url, { method: 'GET', cache: 'no-store' });
-            if (!check.ok || !String(check.headers.get('content-type') || '').startsWith('image/')) {
-                throw new Error('Uploaded image cannot be viewed publicly. Check site-media bucket visibility and read policy.');
-            }
+            const url = await uploadJobImage(blob);
             const task = state.tasks.find(t => t.id === taskId);
             if (!task || task.repairSerials?.[slot]?.captured !== captured) return false;
             task.repairPhotos = { ...(task.repairPhotos || {}), [slot]: url };
@@ -10669,8 +10344,8 @@ function scanPlate(id, slot, image, enhance = false, onlyMissing = false) {
     // now (Open + In Progress), so they don't have to wade through history to
     // see today's work.
     function renderTechHome() {
-        state.allTasks = JSON.parse(localStorage.getItem('ca_tasks')) || state.allTasks;
-        state.allOrders = JSON.parse(localStorage.getItem('ca_orders')) || state.allOrders;
+        state.allTasks = JSON.parse(appStorage.getItem('ca_tasks')) || state.allTasks;
+        state.allOrders = JSON.parse(appStorage.getItem('ca_orders')) || state.allOrders;
 
         if (!state.currentUser || state.currentUser.role !== 'technician') return;
 
@@ -10768,8 +10443,8 @@ function scanPlate(id, slot, image, enhance = false, onlyMissing = false) {
     // record of tasks they've already finished, distinct from Home (which only
     // shows what's still active).
     function renderTechDashboard() {
-        state.allTasks = JSON.parse(localStorage.getItem('ca_tasks')) || state.allTasks;
-        state.allOrders = JSON.parse(localStorage.getItem('ca_orders')) || state.allOrders;
+        state.allTasks = JSON.parse(appStorage.getItem('ca_tasks')) || state.allTasks;
+        state.allOrders = JSON.parse(appStorage.getItem('ca_orders')) || state.allOrders;
 
         if (!state.currentUser || state.currentUser.role !== 'technician') return;
 
@@ -10959,7 +10634,7 @@ function scanPlate(id, slot, image, enhance = false, onlyMissing = false) {
     }
 
     function saveTaskDelay(taskId) {
-        state.allTasks = JSON.parse(localStorage.getItem('ca_tasks')) || state.allTasks;
+        state.allTasks = JSON.parse(appStorage.getItem('ca_tasks')) || state.allTasks;
         const task = state.tasks.find(t => t.id === taskId);
         if (!task || !state.currentUser) return;
         if (state.currentUser.role !== 'technician' || !isTaskAssignedTo(task, state.currentUser.username)) {
@@ -10993,7 +10668,7 @@ function scanPlate(id, slot, image, enhance = false, onlyMissing = false) {
 
     // Takes the fix off hold (early, or after its delay date arrived).
     function resumeDelayedTask(taskId) {
-        state.allTasks = JSON.parse(localStorage.getItem('ca_tasks')) || state.allTasks;
+        state.allTasks = JSON.parse(appStorage.getItem('ca_tasks')) || state.allTasks;
         const task = state.tasks.find(t => t.id === taskId);
         if (!task || !state.currentUser) return;
         const isTaskManager = isTopAdmin(state.currentUser.role) || state.currentUser.role === 'hr';
@@ -11136,7 +10811,7 @@ function scanPlate(id, slot, image, enhance = false, onlyMissing = false) {
         if (!box) return;
         if (!state.currentUser || !isTopAdmin(state.currentUser.role)) { box.innerHTML = ''; return; }
 
-        const isRealHead = isTopAdmin(state.currentUser.role);
+        const isRealHead = cloud.canSwitch;
         const editing = editingStaffId ? state.users.find(u => u.id === editingStaffId) : null;
         const cats = getStaffCategories();
         const catOptions = Object.keys(cats)
@@ -11234,6 +10909,7 @@ function scanPlate(id, slot, image, enhance = false, onlyMissing = false) {
     // staffId = edit that employee; no argument = add a new one.
     function openStaffAccountModal(staffId) {
         editingStaffId = typeof staffId === 'string' ? staffId : null;
+        if (editingStaffId && !canManageAccount(state.users.find(u => u.id === editingStaffId))) return;
         pendingStaffPhotoDataUrl = null;
         renderStaffForm();
         const modal = document.getElementById('staffAccountModal');
@@ -11338,7 +11014,7 @@ function scanPlate(id, slot, image, enhance = false, onlyMissing = false) {
             showToast('Only the Admin or the Executive Director can rate employees.', 'error');
             return;
         }
-        state.allTasks = JSON.parse(localStorage.getItem('ca_tasks')) || state.allTasks;
+        state.allTasks = JSON.parse(appStorage.getItem('ca_tasks')) || state.allTasks;
         const task = state.tasks.find(t => t.id === taskId);
         if (!task || !isTaskAssignedTo(task, username)) return;
         task.laborRatings = task.laborRatings || {};
@@ -11496,7 +11172,7 @@ function scanPlate(id, slot, image, enhance = false, onlyMissing = false) {
     function renderTeamCards() {
         const grid = document.getElementById('manageTeamGrid');
         if (!grid || !state.currentUser || !isTopAdmin(state.currentUser.role)) return;
-        const isRealHead = isTopAdmin(state.currentUser.role);
+        const isRealHead = cloud.canSwitch;
         const searchBox = document.getElementById('manageTeamSearch');
         const term = searchBox ? searchBox.value.trim().toLowerCase() : '';
         const staff = state.users
@@ -11514,7 +11190,10 @@ function scanPlate(id, slot, image, enhance = false, onlyMissing = false) {
             'executive': 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-400'
         };
         grid.innerHTML = staff.map(u => {
-            const canChange = !(u.role === 'executive' && !isRealHead);
+            const canChange = canManageAccount(u);
+            const transfer = cloud.canSwitch && u.role === 'technician' ?
+                `<button type="button" class="worker-transfer" onclick="moveWorker('${u.id}')"><i class="fa-solid fa-right-left"></i>
+                ${nonAcView() ? L('Move to AC','نقل إلى التكييفات') : L('Move to other appliances','نقل إلى الأجهزة الأخرى')}</button>` : '';
             const actions = canChange ? `
                 <button onclick="openStaffAccountModal('${u.id}')" class="w-8 h-8 rounded-lg text-sky-500 hover:bg-sky-50 dark:hover:bg-slate-800 transition" title="Edit Staff Account"><i class="fa-solid fa-pen-to-square"></i></button>
                 <button onclick="openDeleteUserModal('${u.id}', '${u.username}')" class="w-8 h-8 rounded-lg text-red-500 hover:bg-red-50 dark:hover:bg-slate-800 transition" title="Delete Staff Account"><i class="fa-solid fa-trash-can"></i></button>` : '';
@@ -11530,6 +11209,7 @@ function scanPlate(id, slot, image, enhance = false, onlyMissing = false) {
                         <span class="inline-block mt-1.5 text-[10px] font-extrabold px-2.5 py-1 rounded-full ${roleColors[u.role] || 'bg-slate-100 text-slate-500'}">${escapeHtml(getPositionLabel(u))}</span>
                     </div>
                     <div class="flex items-center shrink-0">${actions}</div>
+                ${transfer}
                 </div>
                 <div class="grid grid-cols-2 gap-2 text-[11px]">
                     <div class="rounded-xl bg-slate-50 dark:bg-slate-800/60 px-3 py-2">
@@ -11790,7 +11470,7 @@ function scanPlate(id, slot, image, enhance = false, onlyMissing = false) {
             <label class="block font-bold uppercase text-slate-500 mb-1 text-[10px]">${L('Image (optional)', 'صورة (اختياري)')}</label>
             <div class="flex items-center gap-3">
                 <div id="${previewElId}" class="w-14 h-14 rounded-xl bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 flex items-center justify-center text-slate-300 dark:text-slate-600 shrink-0 overflow-hidden">
-                    ${existingUrl ? `<img src="${escapeHtml(existingUrl)}" class="w-full h-full object-cover" alt="Preview">` : `<i class="fa-solid fa-image"></i>`}
+                    ${existingUrl ? `<img src="${escapeHtml(mediaSrc(existingUrl))}" class="w-full h-full object-cover" alt="Preview">` : `<i class="fa-solid fa-image"></i>`}
                 </div>
                 <input type="file" id="${fileInputId}" accept="image/*" onchange="${onchangeFn}(event)" class="${IMAGE_PICK_INPUT_CLS}">
             </div>
@@ -11834,7 +11514,7 @@ function scanPlate(id, slot, image, enhance = false, onlyMissing = false) {
         let role = null;
         let position = null;
         if (category === 'executive') {
-            if (!isTopAdmin(state.currentUser.role)) {
+            if (!cloud.canSwitch) {
                 showToast('Only the Admin or the Executive Director can add or delete an Executive Director.', 'error');
                 return;
             }
@@ -11869,7 +11549,7 @@ function scanPlate(id, slot, image, enhance = false, onlyMissing = false) {
         // ---- Edit an existing employee ----
         if (editingStaffId) {
             if (!editingUser) { showToast('Employee not found.', 'error'); closeStaffAccountModal(); return; }
-            if (editingUser.role === 'head-admin' || (editingUser.role === 'executive' && !isTopAdmin(state.currentUser.role))) {
+            if (!canManageAccount(editingUser)) {
                 showToast('Only the Admin can add or delete an Executive Director.', 'error');
                 return;
             }
@@ -11883,27 +11563,11 @@ function scanPlate(id, slot, image, enhance = false, onlyMissing = false) {
                     showToast(t('fp_invalid_pw'), 'error');
                     return;
                 }
-                if (supabaseClient) {
-                    const { data: sess } = await supabaseClient.auth.getSession();
-                    if (!sess || !sess.session) {
-                        showToast(L('Your server session has ended. Log out, log in again, then retry.', 'انتهت جلسة الخادم. سجّل الخروج ثم الدخول وأعد المحاولة.'), 'error');
-                        return;
-                    }
-                    const { error } = await supabaseClient.rpc('admin_set_password', { p_username: editingUser.username, p_new_password: newPw });
-                    if (error) {
-                        const m = error.message || '';
-                        showToast(
-                            (error.code === 'PGRST202' || /could not find the function/i.test(m)) ? L('Run supabase_admin_set_password.sql once in Supabase first.', 'شغّل ملف supabase_admin_set_password.sql مرة واحدة في Supabase أولاً.')
-                            : /not_signed_in|permission denied/i.test(m) ? L('Session expired. Log out and log in again, then retry.', 'انتهت الجلسة. سجّل الخروج ثم الدخول وأعد المحاولة.')
-                            : /not_allowed/.test(m) ? L('You are not allowed to change this password.', 'غير مسموح لك بتغيير كلمة السر هذه.')
-                            : /no_auth_account/.test(m) ? L('This employee has no login on the server.', 'هذا الموظف ليس لديه حساب دخول على الخادم.')
-                            : (m || 'Password change failed.'), 'error');
-                        return;
-                    }
-                }
+                try {
+                    await serviceRequest({action:'password',section:cloud.section,id:editingUser.id,password:newPw});
+                } catch { return authUnavailable(); }
             }
             const oldRole = editingUser.role;
-            if (limitedExecutive(editingUser)) editingUser.jobScope = 'non-ac';
             editingUser.name = name;
             editingUser.role = role;
             editingUser.position = position;
@@ -11914,7 +11578,7 @@ function scanPlate(id, slot, image, enhance = false, onlyMissing = false) {
             // Moved out of the Technical team: their open tasks go back to "Not Assigned".
             if (oldRole === 'technician' && role !== 'technician') releaseTechnicianTasks(editingUser.username);
             saveState();
-            showToast(newPwHash ? `${name} updated — new password set.` : `${name} updated.`, 'success');
+            showToast(newPw ? `${name} updated — new password set.` : `${name} updated.`, 'success');
             closeStaffAccountModal();
             renderAdminDashboard();
             return;
@@ -11996,7 +11660,7 @@ function scanPlate(id, slot, image, enhance = false, onlyMissing = false) {
         }
 
         const task = state.tasks.find(t => t.id === taskId);
-        if (!task) return;
+        if (!task || !inSection(task)) return;
 
         if (task.status === 'Done') {
             showToast('This task is already Done — the assigned technician can no longer be changed.', 'error');
@@ -12027,7 +11691,7 @@ function scanPlate(id, slot, image, enhance = false, onlyMissing = false) {
             return;
         }
 
-        if (!state.users.some(u => u.username === newAssignee && (isAssistant ? isAssistantUser(u) : isPlainTechnician(u)))) {
+        if (!isValidAssignee(newAssignee,isAssistant)) {
             showToast('Please choose a valid technician to reassign to.', 'error');
             renderAdminDashboard();
             return;
@@ -12158,8 +11822,8 @@ function scanPlate(id, slot, image, enhance = false, onlyMissing = false) {
 
     // Resolves with the technician's current position, or null (after telling them why) when location is off.
     function updateTaskStatus(taskId, newStatus, amountReceived, paymentMethod, acceptPos) {
-        state.allTasks = JSON.parse(localStorage.getItem('ca_tasks')) || state.allTasks;
-        state.allOrders = JSON.parse(localStorage.getItem('ca_orders')) || state.allOrders;
+        state.allTasks = JSON.parse(appStorage.getItem('ca_tasks')) || state.allTasks;
+        state.allOrders = JSON.parse(appStorage.getItem('ca_orders')) || state.allOrders;
 
         const task = state.tasks.find(item => item.id === taskId);
         if (!task) return;
@@ -12273,8 +11937,8 @@ function scanPlate(id, slot, image, enhance = false, onlyMissing = false) {
     // withdraw -> return. Pops a NEW unassigned task on the board for admin/Customer Services.
     // The customer keeps seeing "In Progress" (or "On The Way" for the return leg).
     function handOffTask(taskId, nextPhase) {
-        state.allTasks = JSON.parse(localStorage.getItem('ca_tasks')) || state.allTasks;
-        state.allOrders = JSON.parse(localStorage.getItem('ca_orders')) || state.allOrders;
+        state.allTasks = JSON.parse(appStorage.getItem('ca_tasks')) || state.allTasks;
+        state.allOrders = JSON.parse(appStorage.getItem('ca_orders')) || state.allOrders;
 
         const task = state.tasks.find(item => item.id === taskId);
         if (!task || !state.currentUser) return;
@@ -12462,10 +12126,10 @@ function scanPlate(id, slot, image, enhance = false, onlyMissing = false) {
     function checkTechNotifications() {
         const me = state.currentUser;
         if (!me || me.role !== 'technician') return;
-        state.allTasks = JSON.parse(localStorage.getItem('ca_tasks')) || state.allTasks;
-        const key = `ca_task_seen_${me.username}`;
+        state.allTasks = JSON.parse(appStorage.getItem('ca_tasks')) || state.allTasks;
+        const key = 'ca_task_seen_' + cloud.section + '_' + me.id;
         let seen = {};
-        try { seen = JSON.parse(localStorage.getItem(key)) || {}; } catch (e) { seen = {}; }
+        try { seen = JSON.parse(sessionStorage.getItem(key)) || {}; } catch (e) { seen = {}; }
 
         const popups = [];
         state.tasks.forEach(task => {
@@ -12490,7 +12154,7 @@ function scanPlate(id, slot, image, enhance = false, onlyMissing = false) {
             seen[task.id] = stamp;
             if (popup) popups.push(popup);
         });
-        localStorage.setItem(key, JSON.stringify(seen));
+        sessionStorage.setItem(key, JSON.stringify(seen));
 
         popups.slice(0, 3).forEach(p => showTaskPopup(...p));
         if (popups.length > 3) {
@@ -12501,10 +12165,13 @@ function scanPlate(id, slot, image, enhance = false, onlyMissing = false) {
     function renderApp() {
         applyLanguage();
         renderAuthBox();
-        renderHomeGallery();
-        renderProducts();
-        renderTechServices();
-        renderPolicies();
+        renderServiceSwitcher();
+        if (!nonAcView()) {
+            renderHomeGallery();
+            renderProducts();
+            renderTechServices();
+            renderPolicies();
+        }
         applyRoleBasedNav();
         refreshQuickNav(getCurrentViewId());
         applySiteRename();
@@ -12547,6 +12214,17 @@ function scanPlate(id, slot, image, enhance = false, onlyMissing = false) {
         if (insuranceNav) insuranceNav.classList.toggle('hidden', !(isTopAdmin(role) || isCustomerServices));
         const paymentsNav = document.getElementById('nav-payments');
         if (paymentsNav) paymentsNav.classList.toggle('hidden', !(isTopAdmin(role) || isCustomerServices));
+        for (const id of ['home','about','reviews','products','tech-fix','contact']) {
+            const nav = document.getElementById('nav-' + id);
+            if (nav && nonAcView()) nav.classList.add('hidden');
+        }
+        if (nonAcView()) {
+            document.title = 'Cooling Art';
+            botDismissNudge();
+            for (const id of ['contactBotPanel','contactBotBtn']) document.getElementById(id)?.remove();
+            document.querySelector('footer')?.setAttribute('hidden','');
+            if (dashNav && !isTechnician) dashNav.classList.remove('hidden');
+        }
         updatePaymentsBadge();
         if (typeof updateChatsBadge === 'function') updateChatsBadge();
 
@@ -12564,7 +12242,7 @@ function scanPlate(id, slot, image, enhance = false, onlyMissing = false) {
     async function bootstrapCoolingArt() {
         if (window.__coolingArtBootstrapped) return;
         window.__coolingArtBootstrapped = true;
-        await restoreSession();
+        try { await restoreSession(); } finally { document.documentElement.classList.remove('resuming'); }
         setInterval(checkLateTasks, 10000);
         setInterval(checkTechNotifications, 10000);
         // Keeps Customer Services / Head Admin's "Customer Chats" list live so a new
@@ -12575,11 +12253,12 @@ function scanPlate(id, slot, image, enhance = false, onlyMissing = false) {
         }, 3000);
         applyLanguage();
         renderApp();
-        initContactBot();
+        if (!nonAcView()) initContactBot();
         // Prefer the URL hash (works with browser back/forward), then fall back to the
         // last-visited view so a plain page refresh reopens where the person left off.
         const initialView = location.hash ? location.hash.replace('#', '') : (sessionStorage.getItem('ca_last_view') || 'home');
         navigateTo(initialView, true);
+
     }
 
     if (document.readyState === 'loading') {
@@ -12620,7 +12299,6 @@ function scanPlate(id, slot, image, enhance = false, onlyMissing = false) {
     }
 
     function confirmResetTotalRevenue() {
-    if (nonAcView()) return;
         if (!state.currentUser || !isTopAdmin(state.currentUser.role)) {
             showToast('Only the head admin can reset revenue.', 'error');
             return;
@@ -12633,7 +12311,6 @@ function scanPlate(id, slot, image, enhance = false, onlyMissing = false) {
     }
 
     function executeRevenueReset() {
-    if (nonAcView()) return;
         closeRevenueResetModal();
         state.revenueResetBaseline = getAllRevenue();
         saveState();
@@ -13067,6 +12744,7 @@ function scanPlate(id, slot, image, enhance = false, onlyMissing = false) {
         try {
             if (!sessionStorage.getItem('ca_bot_nudged')) setTimeout(() => {
                 const p = document.getElementById('contactBotPanel');
+            if (nonAcView()) return;
                 if ((p && !p.classList.contains('hidden')) || document.getElementById('contactBotNudge')) return;
                 const n = document.createElement('div');
                 n.id = 'contactBotNudge';
@@ -13215,9 +12893,8 @@ function scanPlate(id, slot, image, enhance = false, onlyMissing = false) {
             return;
         }
 
-        // Guest: show two separate input fields for name and phone
-        botAddMessage('bot', `<strong>${L('Hello! Welcome to Cooling Art.', 'مرحباً! أهلاً بك في كولينج آرت.')}</strong><br>${L('To help you faster, please enter your name and phone number below.', 'لخدمتك بشكل أسرع، يرجى إدخال اسمك ورقم هاتفك أدناه.')}`);
-        showBotCredentialForm();
+        botAddMessage('bot', L('Sign in to contact Customer Service and see your conversations.', 'سجّل الدخول للتواصل مع خدمة العملاء وفتح محادثاتك.'));
+        botShowMenu([{icon:'fa-user',label:L('Sign in','تسجيل الدخول'),action:'openAuthModal()'}]);
     }
 
     function handleBotInput() {
@@ -13524,15 +13201,19 @@ function botDismissNudge() {
                 { icon: 'fa-list', label: L('Main menu', 'القائمة الرئيسية'), action: 'showBotMainMenu()' }
             ]);
         } else if (topic === 'cs') {
-            const csUsers = state.users.filter(u => u.role === 'hr');
-            if (!csUsers.length) {
-                botAddMessage('bot', L('Sorry, no customer service agent is available right now. Please try again later.', 'عذراً، لا يتوفر وكيل خدمة عملاء حالياً. يرجى المحاولة لاحقاً.'));
-                showBotMainMenu();
-                return;
-            }
+            botShowMenu([
+                {icon:'fa-snowflake', label:L('Air conditioning','التكييفات'),action:'startServiceChat("ac")'},
+                {icon:'fa-plug', label:L('Other appliances','الأجهزة الأخرى'),action:'startServiceChat("other")'}
+            ]);
+        }
+    }
+
+    let chatService = 'ac';
+    function startServiceChat(service) {
+            botHideMenu();
+            chatService = service;
             botStep = 'await_issue';
             botAddMessage('bot', L('Sure! Please type your question or describe what you need, and I will pass it to our customer service team right away.', 'بالتأكيد! اكتب سؤالك أو ما تحتاجه وسأقوم بتمريره إلى فريق خدمة العملاء فوراً.'));
-        }
     }
 
     function botNavigate(view) {
@@ -13574,23 +13255,23 @@ function botDismissNudge() {
     // ================= CUSTOMER SERVICE CHATS (no assignment: any agent can answer) =================
     function loadCsChats() {
         try {
-            const stored = JSON.parse(localStorage.getItem('ca_cs_chats'));
+            const stored = JSON.parse(appStorage.getItem('ca_cs_chats'));
             if (Array.isArray(stored)) return stored;
         } catch (e) { /* none saved yet */ }
         return [];
     }
 
     function saveCsChats(chats) {
-        localStorage.setItem('ca_cs_chats', JSON.stringify(chats));
+        appStorage.setItem('ca_cs_chats', JSON.stringify(chats));
     }
 
     function createCsChat({ name, phone, topic, userId }) {
         const chats = loadCsChats();
-        // Chats are not assigned to anyone: every Customer Services agent sees them and any of them can answer.
-        if (!state.users.some(u => u.role === 'hr')) return null;
+        if (!state.currentUser) return null;
         const now = new Date().toISOString();
         const chat = {
             id: createDateBasedId('CHAT'),
+            serviceSection: chatService,
             customerName: name || 'Customer',
             customerPhone: phone || '',
             customerUserId: userId || null,   // links back to the registered account, when known
@@ -14258,7 +13939,7 @@ window.addEventListener('resize', () => { if (window.innerWidth >= 1024) closeMo
 
 
 // Load the shared gallery from the cloud as soon as the page is ready
-window.addEventListener('DOMContentLoaded', () => { syncHomeGalleryFromCloud(true); });
+// Home gallery is loaded by navigateTo after account verification.
 
 
 // ================= LIVE VISUALS: falling snowflakes, mouse parallax, scroll progress =================

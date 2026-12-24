@@ -1695,3 +1695,52 @@ body:has(#view-admin-dashboard:not(.hidden)) #ambientBg::after {
     .pv-photo { align-self:stretch; }
     .pv-image { height:100%; max-height:320px; }
 }
+
+
+html.resuming body { visibility: hidden; }
+#serviceSwitcher:not([hidden]) {
+    display: flex;
+    align-self: flex-start;
+    gap: .25rem;
+    padding: .25rem;
+    margin-block-end: 1rem;
+    border: 1px solid #94a3b84a;
+    background: #94a3b820;
+    border-radius: 1rem;
+    max-width: 100%;
+}
+#serviceSwitcher button {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: .55rem;
+    border-radius: .75rem;
+    padding: .65rem 1.1rem;
+    min-height: 44px;
+    font-size: .875rem;
+    line-height: 1.25;
+    font-weight: 800;
+    transition: color .15s, background .15s;
+}
+#serviceSwitcher button[aria-pressed="true"] {
+    color: white;
+    background: #0369a1;
+    box-shadow: 0 2px 5px #0c4a6e30;
+}
+#serviceSwitcher button[aria-pressed="false"]:hover { background: #94a3b82e; }
+#serviceSwitcher button:focus-visible { outline: 3px solid #38bdf8; outline-offset: 2px; }
+.worker-transfer {
+    display: inline-flex;
+    align-items: center;
+    gap: .45rem;
+    border: 1px solid #94a3b850;
+    border-radius: .625rem;
+    padding: .5rem .75rem;
+    font-size: .75rem;
+    font-weight: 700;
+}
+.worker-transfer:hover { background: #38bdf822; }
+@media (max-width: 540px) {
+    #serviceSwitcher:not([hidden]) { width: 100%; }
+    #serviceSwitcher button { flex: 1; padding: .55rem .4rem; font-size: .76rem; gap: .35rem; }
+}
