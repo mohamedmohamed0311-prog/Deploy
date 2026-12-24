@@ -47,7 +47,7 @@ function canSaveKey(key) {
     if (role === 'customer') return ['ca_orders','ca_tasks','ca_cs_chats'].includes(key);
     if (role === 'technician') return ['ca_orders','ca_tasks','ca_live_locations'].includes(key);
     if (role === 'hr') return ['ca_orders','ca_tasks','ca_cs_chats','ca_customer_folders','ca_import_ledger'].includes(key);
-    return isTopAdmin(role) && !(nonAcView() && ['ca_services','ca_products','ca_about_videos','ca_policies','ca_contact'].includes(key));
+    return isTopAdmin(role);
 }
 
 async function serviceRequest(body) {
@@ -83,9 +83,10 @@ function changesSince(base,values) {
     return changes;
 }
 
-function acceptSnapshot(snapshot,pending={}) {
+function acceptSnapshot(snapshot,pending={},requestedSection=cloud.section) {
     const {data,profile,section,canSwitch,revision} = snapshot;
-    if (state.currentUser && (profile?.id !== state.currentUser.id || section !== cloud.section)) throw Error('Session changed');
+    if (state.currentUser && (profile?.id !== state.currentUser.id || section !== requestedSection)) throw Error('Session changed');
+    if (section !== cloud.section && snapshot.reuseSite) throw Error('Catalog unavailable');
     if (profile && !data.ca_users.some(u => u.id === profile.id)) throw Error('Account unavailable');
     if (snapshot.reuseSite) {
         for (const key of ['ca_products','ca_services','ca_policies','ca_contact','ca_about_videos']) {
@@ -182,7 +183,7 @@ async function beginSession() {
     return state.currentUser;
 }
 
-const pollService = () => { if (!document.hidden) syncService(true).catch(() => {}); };
+const pollService = () => { if (!document.hidden && !cloud.switching) syncService(true).catch(() => {}); };
 setInterval(pollService,CLOUD_POLL_MS);
 document.addEventListener('visibilitychange',pollService);
 window.addEventListener('beforeunload',e => {
@@ -193,14 +194,20 @@ window.addEventListener('beforeunload',e => {
 
 function renderServiceSwitcher() {
     const box = document.getElementById('serviceSwitcher');
+    if (!box) return;
+    box.hidden = !cloud.canSwitch || ['home','reviews'].includes(getCurrentViewId());
+    if (cloud.canSwitch && box.childElementCount === 2) {
+        for (const btn of box.children) btn.setAttribute('aria-pressed',String(btn.value === cloud.section));
+        return;
+    }
     box.replaceChildren();
-    box.hidden = !cloud.canSwitch;
     if (!cloud.canSwitch) return;
     box.setAttribute('aria-label',L('Service section','قسم الصيانة'));
     for (const [key,title,icon] of [['ac',L('Air conditioning','التكييفات'),'fa-snowflake'],
         ['other',L('Other appliances','الأجهزة الأخرى'),'fa-plug']]) {
         const btn = document.createElement('button');
         btn.type = 'button';
+        btn.value = key;
         btn.setAttribute('aria-pressed',String(key === cloud.section));
         btn.innerHTML = '<i aria-hidden="true" class="fa-solid ' + icon + '"></i>' + title;
         btn.onclick = () => switchService(key);
@@ -208,16 +215,60 @@ function renderServiceSwitcher() {
     }
 }
 
+// Only replace the view content. Keep the header, menu, switcher and route in place.
+let cleanContent;
+function resetSectionViews() {
+    stopHomeGalleryTimer();
+    clearTimeout(gallerySnapTimeout);
+    if (liveMap) liveMap.remove();
+    liveMap = liveMapTiles = null;
+    liveMapFitted = false;
+    for (const cache of [liveMapMarkers,insuranceUi,repairPhotoCache]) {
+        for (const key of Object.keys(cache)) delete cache[key];
+    }
+    for (const set of [expandedOrderFolders,expandedOrderRows,expandedCustomerFolders,expandedLaborUsers,
+                       plateScans,plateFailures,plateReports,viewerScans,photoSelections]) set.clear();
+    taskBoardSignature = csWindowKey = arabiQuery = paymentTechSearch = paymentTechAssignee = '';
+    activeTaskCounter = activeWorkloadTech = arabiLastResult = intakeLastResult = csSelectedChatId = null;
+    csFilters = {q:'',rating:'all',agent:'all',closer:'all',from:'',to:''};
+    arabiPage = 0;
+    arabiFilter = arabiStatus = folderSourceFilter = finishedSourceFilter = 'all';
+    pendingNewProductImage = pendingNewServiceImage = pendingAboutVideoFile = pendingCheckoutOrder = null;
+    policyEditing = whoEditing = cloud.renderPending = false;
+    repairAppliance = availableAppliances()[0];
+    productAppliance = 'all';
+    serviceFocusId = productFocusId = videoFocusId = null;
+    if (cleanContent) {
+        const main = document.getElementById('appMain');
+        const switcher = document.getElementById('serviceSwitcher');
+        for (const child of [...main.children]) if (child !== switcher) child.remove();
+        main.append(cleanContent.cloneNode(true));
+    }
+}
 async function switchService(section) {
-    if (!cloud.canSwitch || section === cloud.section || !['ac','other'].includes(section)) return;
+    if (!cloud.canSwitch || cloud.switching || section === cloud.section || !['ac','other'].includes(section) ||
+        ['home','reviews'].includes(getCurrentViewId())) return;
+    cloud.switching = true;
     try {
         document.body.inert = true;
+        const id = state.currentUser.id;
+        const view = getCurrentViewId();
         await syncService();
-        sessionStorage.setItem('ca_service_section',JSON.stringify({id:state.currentUser.id,section}));
-        // Rebuild maps, photo viewers, filters, notifications and modal state
-        // from a clean document. A late response cannot enter the next workspace.
-        location.reload();
-    } catch { document.body.inert = false; reportSyncError(); }
+        const snapshot = await serviceRequest({action:'read',section});
+        if (!snapshot.canSwitch || snapshot.profile?.id !== id || snapshot.section !== section || snapshot.reuseSite) throw Error('Session changed');
+        if (cloud.request || Object.keys(changesSince(cloud.base,cloud.values)).length) await syncService();
+        acceptSnapshot(snapshot,{},section);
+        sessionStorage.setItem('ca_service_section',JSON.stringify({id,section}));
+        resetSectionViews();
+        if (location.hash !== '#' + view) history.replaceState({view},'', '#' + view);
+        renderApp();
+        navigateTo(view,true);
+        if (!nonAcView()) initContactBot();
+    } catch {
+        // Recover from a rendering failure without ever leaving stale content visible.
+        if (cloud.section === section) { document.body.hidden = true; location.reload(); }
+        else showToast(L('Unable to switch. Please try again.', 'تعذر التبديل. حاول مرة أخرى.'),'error');
+    } finally { document.body.inert = false; cloud.switching = false; }
 }
 
 async function moveWorker(id) {
@@ -362,7 +413,7 @@ async function cloudExternalizeMedia(value, minLength = CLOUD_MEDIA_LIMIT) {
                 try {
                     const blob = await (await fetch(node)).blob();
                     const ext = (blob.type.split('/')[1] || 'bin').split(';')[0].replace('quicktime', 'mov');
-                    const path = `uploads/${Date.now()}-${Math.random().toString(36).slice(2, 8)}.${ext}`;
+                    const path = `uploads/${nonAcView() ? 'other/' : ''}${crypto.randomUUID()}.${ext}`;
                     const { error } = await supabaseClient.storage.from(CLOUD_BUCKET).upload(path, blob, { contentType: blob.type, upsert: false });
                     if (error) { console.warn('[Cloud] media upload failed:', error.message); return node; }
                     const { data } = supabaseClient.storage.from(CLOUD_BUCKET).getPublicUrl(path);
@@ -546,7 +597,7 @@ const ADMIN_EMAIL = 'moayadahmed922@gmail.com';
 
 // Keep existing references stable. Appliance-only records use the company initials.
 // The `prefix` argument is kept so older calls still work, but it no longer shows up in the ID.
-function createDateBasedId(prefix) {
+function createDateBasedId(prefix, appliance) {
     const now = new Date();
     const year = now.getFullYear();
     const month = String(now.getMonth() + 1).padStart(2, '0');
@@ -555,7 +606,7 @@ function createDateBasedId(prefix) {
     let tries = 0;
     do {
         const randomDigits = Array.from({ length: 6 }, () => Math.floor(Math.random() * 10)).join('');
-        id = `${nonAcView() ? 'CA' : 'AC'}-${year}${month}${day}-${randomDigits}`;
+        id = `${nonAcView() || (appliance && appliance !== 'ac') ? 'CA' : 'AC'}-${year}${month}${day}-${randomDigits}`;
     } while (idAlreadyUsed(id) && ++tries < 50);
     return id;
 }
@@ -734,8 +785,8 @@ function applianceOf(job) {
 
 function applianceLabel(key) { return L(...APPLIANCES[key]); }
 function isNonAcAppliance(task) { return applianceOf(task) !== 'ac'; }
-function applianceBadge(task) {
-    return isFixTask(task) ? `<span class="inline-block rounded-lg px-2 py-1 text-xs font-bold bg-teal-50 text-teal-800 dark:bg-teal-950 dark:text-teal-200">${applianceLabel(applianceOf(task))}</span>` : '';
+function applianceBadge(task, catalog = false) {
+    return (catalog || isFixTask(task)) ? `<span class="inline-block rounded-lg px-2 py-1 text-xs font-bold bg-teal-50 text-teal-800 dark:bg-teal-950 dark:text-teal-200">${applianceLabel(applianceOf(task))}</span>` : '';
 }
 
 function refreshApplianceFilter(id) {
@@ -1745,8 +1796,8 @@ const TRANSLATIONS = {
         role_customer: "Customer",
         head_badge: "Head",
         hero_tagline: "Egypt's #1 Climate Control Specialists",
-        hero_title_1: "Mastering the Art of ",
-        hero_title_2: "Pure Cooling.",
+        hero_title_1: "Cooling Art ",
+        hero_title_2: "Appliance Sales & Repair",
         home_svc_products_t: "Premium AC Units",
         home_svc_products_d: "High-efficiency inverter split, central and portable units from trusted brands.",
         home_svc_repairs_t: "Fast Technical Fix",
@@ -1759,7 +1810,7 @@ const TRANSLATIONS = {
         home_trust_3: "Pay via InstaPay or Vodafone Cash",
         home_trust_4: "Free seasonal maintenance with insurance",
         hero_desc: "Purchase high-efficiency AC units, request instant technical repairs, and protect your units with our monthly Insurance Protection Plan via InstaPay or Vodafone Cash.",
-        btn_explore_ac: "Explore AC Units",
+        btn_explore_ac: "Products",
         btn_book_fix: "Book Technical Fix",
         btn_insurance_plan: "Insurance Plan",
         products_title: "Air Conditioning Products",
@@ -1926,8 +1977,8 @@ const TRANSLATIONS = {
         feedback_satisfied: "Satisfied",
         feedback_issue: "Issue Reported",
         needs_technician: "Needs Technician",
-        company_name: "Cooling Art Air Conditioning Co.",
-        footer_rights: "© 2026 Cooling Art Platform. All rights reserved. Specialized HVAC & Insurance Services.",
+        company_name: "Cooling Art",
+        footer_rights: "© 2026 Cooling Art. All rights reserved.",
         forgot_password: "Forgot Password?",
         fp_title: "Reset Password",
         fp_desc: "Sign in with your registered phone number to reset your password.",
@@ -1980,8 +2031,8 @@ const TRANSLATIONS = {
         role_customer: "عميل",
         head_badge: "الرئيسي",
         hero_tagline: "متخصصو التحكم في المناخ رقم 1 في مصر",
-        hero_title_1: "إتقان فن ",
-        hero_title_2: "التبريد النقي.",
+        hero_title_1: "كولينج آرت ",
+        hero_title_2: "لبيع وصيانة الأجهزة المنزلية",
         home_svc_products_t: "وحدات تكييف مميزة",
         home_svc_products_d: "وحدات سبليت وسنترال ومحمولة عالية الكفاءة من أفضل الماركات.",
         home_svc_repairs_t: "صيانة فنية سريعة",
@@ -1994,7 +2045,7 @@ const TRANSLATIONS = {
         home_trust_3: "ادفع عبر إنستا باي أو فودافون كاش",
         home_trust_4: "صيانة موسمية مجانية مع التأمين",
         hero_desc: "اشترِ أجهزة التكييف عالية الكفاءة، واطلب صيانة فنية فورية، واحمِ أجهزتك من خلال خطة التأمين الشهري عبر انستا باي أو فودافون كاش.",
-        btn_explore_ac: "تصفح أجهزة التكييف",
+        btn_explore_ac: "المنتجات",
         btn_book_fix: "حجز صيانة فنية",
         btn_insurance_plan: "خطة التأمين",
         products_title: "أجهزة تكييف الهواء",
@@ -2161,8 +2212,8 @@ const TRANSLATIONS = {
         feedback_satisfied: "راضٍ عن الخدمة",
         feedback_issue: "يوجد ملاحظة",
         needs_technician: "بانتظار فني",
-        company_name: "شركة كولينج آرت للتكييف",
-        footer_rights: "© 2026 منصة كولينج آرت. جميع الحقوق محفوظة. خدمات التكييف والتأمين المتخصصة.",
+        company_name: "كولينج آرت",
+        footer_rights: "© 2026 كولينج آرت. جميع الحقوق محفوظة.",
         forgot_password: "نسيت كلمة السر؟",
         fp_title: "إعادة تعيين كلمة السر",
         fp_desc: "سجّل الدخول برقم هاتفك المسجل لإعادة تعيين كلمة السر.",
@@ -2238,8 +2289,20 @@ function getLocationLabel(location) {
     return location;
 }
 
+const applianceCopy = {
+    products_title:['Appliance products','الأجهزة المنزلية'],
+    products_subtitle:['Browse by appliance or search by model.','اختر نوع الجهاز أو ابحث بالموديل.'],
+    search_products_placeholder:['Search products…','ابحث عن منتج…'],
+    btn_order_unit:['Order product','اطلب المنتج'],
+    who_we_are_text:['Cooling Art provides home appliance sales and repairs.','كولينج آرت لبيع وصيانة الأجهزة المنزلية.'],
+    auth_center_note:['For service enquiries, visit ','للاستفسار عن خدماتنا، تفضل بزيارة ']
+};
 function t(key, fallback = '') {
     const lang = state.currentLang || 'en';
+    if (Object.hasOwn(applianceCopy,key) && (nonAcView() ||
+        (!cloud.section && ['products_title','products_subtitle','search_products_placeholder','btn_order_unit'].includes(key)))) {
+        return L(...applianceCopy[key]);
+    }
     if (TRANSLATIONS[lang] && TRANSLATIONS[lang][key]) {
         return TRANSLATIONS[lang][key];
     }
@@ -2735,13 +2798,10 @@ function navigateTo(viewId, fromHistory = false) {
     videoFocusId = videoRoute ? decodeURIComponent(videoRoute[1]) : null;
     if (videoRoute) viewId = 'reviews';
 
-    if (nonAcView() && ['home','products','tech-fix','reviews','about','contact','customer-dashboard'].includes(viewId)) {
-        viewId = state.currentUser?.role === 'technician' ? 'tech-home' : 'admin-dashboard';
-        if (fromHistory) history.replaceState({view:viewId}, '', '#' + viewId);
-    }
     if (viewId === 'user-dashboard') {
         viewId = 'customer-dashboard';
     }
+    if (viewId === 'customer-dashboard' && cloud.section) viewId = 'admin-dashboard';
 
     // Technicians get their own simplified "Home" (today's active tasks)
     // instead of the public marketing homepage — redirect them transparently.
@@ -2862,6 +2922,7 @@ function navigateTo(viewId, fromHistory = false) {
 
     const target = document.getElementById(`view-${viewId}`);
     if (target) target.classList.remove('hidden');
+    renderServiceSwitcher();
 
     const activeNav = document.getElementById(`nav-${viewId}`) || (viewId === 'tech-home' ? document.getElementById('nav-home') : null);
     if (activeNav) {
@@ -3414,7 +3475,13 @@ function loadHomeGallery() {
 
 function saveHomeGallery(images) {
     galleryCache = images;
-    appStorage.setItem('ca_home_gallery', JSON.stringify(images));
+    try { appStorage.setItem('ca_home_gallery', JSON.stringify(images)); }
+    catch { localStorage.removeItem('ca_home_gallery'); } // The cloud copy is authoritative.
+}
+
+// Matches the existing site_gallery edit policy, independent of the selected tab.
+function canEditGallery() {
+    return canEditAbout() && (cloud.canSwitch || cloud.section === 'ac');
 }
 
 function galleryCloudWarn(error) {
@@ -3423,49 +3490,22 @@ function galleryCloudWarn(error) {
     showToast(L('Cloud save failed: ', 'فشل الحفظ السحابي: ') + reason, 'error', 10000);
 }
 
-async function galleryCloudInsert(items) {
-    if (!supabaseClient) return;
-    const base = Date.now();
-    const rows = items.map((g, i) => ({
-        id: g.id, url: g.url, title: g.title || '', added_by: g.addedBy || '',
-        sort_order: g.sort || (base + i)
-    }));
-    try {
-        const { error } = await supabaseClient.from('site_gallery').upsert(rows);
-        if (error) galleryCloudWarn(error);
-    } catch (err) { galleryCloudWarn(err); }
-}
-
-async function galleryCloudDelete(id) {
-    if (!supabaseClient || !id) return;
-    try {
-        const { error } = await supabaseClient.from('site_gallery').delete().eq('id', id);
-        if (error) galleryCloudWarn(error);
-    } catch (err) { galleryCloudWarn(err); }
-}
-
+let galleryRequest = 0;
 // Pulls the shared gallery from Supabase (throttled) and re-renders only if it changed.
 async function syncHomeGalleryFromCloud(force) {
     if (!supabaseClient) return;
     if (!force && Date.now() - galleryLastCloudSync < 30000) return;
     galleryLastCloudSync = Date.now();
+    const request = ++galleryRequest;
     try {
         const { data, error } = await supabaseClient.from('site_gallery').select('*').order('sort_order', { ascending: true });
-        if (error) { console.warn('[Gallery Sync] load failed:', error.message); return; }
+        if (request !== galleryRequest) return;
+        if (error || !Array.isArray(data)) { galleryLastCloudSync = 0; return; }
         const local = loadHomeGallery();
-        if (data && data.length) {
-            const remote = data.map(r => ({ id: r.id, url: r.url, title: r.title || '', addedBy: r.added_by || '', sort: r.sort_order }));
-            const changed = remote.length !== local.length || remote.some((g, i) => g.id !== local[i].id);
+        const remote = data.map(r => ({ id:r.id, url:r.url, title:r.title || '', sort:r.sort_order }));
+        if (remote.length !== local.length || remote.some((g,i) =>
+            g.id !== local[i].id || g.url !== local[i].url || g.title !== local[i].title)) {
             saveHomeGallery(remote);
-            if (changed) {
-                if (galleryIndex > remote.length - 1) galleryIndex = 0;
-                if (document.getElementById('homeGallerySection')) renderHomeGallery();
-            }
-        } else if (local.length && typeof canEditAbout === 'function' && canEditAbout()) {
-            // First run after deploy: push the images this admin already has on this device to the cloud.
-            await galleryCloudInsert(local.map((g, i) => ({ ...g, sort: Date.now() + i })));
-        } else if (local.length) {
-            saveHomeGallery([]);
             if (document.getElementById('homeGallerySection')) renderHomeGallery();
         }
     } catch (err) { console.warn('[Gallery Sync] exception:', err); }
@@ -3487,7 +3527,7 @@ function renderHomeGallery() {
     const box = document.getElementById('homeGallerySection');
     if (!box) return;
     if (gallerySnapTimeout) { clearTimeout(gallerySnapTimeout); gallerySnapTimeout = null; }
-    const canEdit = canEditAbout();
+    const canEdit = canEditGallery();
     const images = loadHomeGallery();
     if (galleryIndex > images.length - 1) galleryIndex = 0;
 
@@ -3604,7 +3644,7 @@ function applyHomeGalleryIndex(instant) {
 // URL, downsized/compressed on a canvas (keeps localStorage usage sane),
 // then saved as base64. No external links involved.
 function handleAddGalleryImageFile(e) {
-    if (!canEditAbout()) {
+    if (!canEditGallery()) {
         showToast(L('Only admins can edit the gallery.', 'المعرض متاح للتعديل من المسؤولين فقط.'), 'error');
         e.target.value = '';
         return;
@@ -3619,24 +3659,23 @@ function handleAddGalleryImageFile(e) {
     const reader = new FileReader();
     reader.onload = ev => {
         const img = new Image();
-        img.onload = () => {
+        img.onload = async () => {
             let w = img.width, h = img.height;
             if (w > GALLERY_MAX_DIMENSION) { h = Math.round(h * GALLERY_MAX_DIMENSION / w); w = GALLERY_MAX_DIMENSION; }
             const canvas = document.createElement('canvas');
             canvas.width = w; canvas.height = h;
             canvas.getContext('2d').drawImage(img, 0, 0, w, h);
             const dataUrl = canvas.toDataURL('image/jpeg', 0.82);
-            const images = loadHomeGallery();
-            const newImg = { id: createDateBasedId('IMG'), url: dataUrl, title: '', addedBy: state.currentUser.username, addedAt: new Date().toISOString(), sort: Date.now() };
-            images.push(newImg);
+            const newImg = { id:crypto.randomUUID(), url:dataUrl, title:'', sort:Date.now() };
             try {
-                saveHomeGallery(images);
-                galleryCloudInsert([newImg]);
-            } catch (err) {
-                showToast(L('Storage is full — delete an old image first.', 'مساحة التخزين ممتلئة — احذف صورة قديمة أولاً.'), 'error');
-                return;
-            }
-            galleryIndex = images.length - 1;
+                const {error} = await supabaseClient.from('site_gallery').insert({
+                    id:newImg.id, url:dataUrl, title:'', added_by:state.currentUser.username, sort_order:newImg.sort
+                });
+                if (error) throw error;
+            } catch (err) { galleryCloudWarn(err); return; }
+            galleryRequest++;
+            saveHomeGallery([...loadHomeGallery(),newImg]);
+            galleryIndex = loadHomeGallery().length - 1;
             renderHomeGallery();
             showToast(L('Image added to the gallery.', 'تمت إضافة الصورة إلى المعرض.'), 'success');
         };
@@ -3647,21 +3686,52 @@ function handleAddGalleryImageFile(e) {
     reader.readAsDataURL(file);
 }
 
-function removeHomeGalleryImage() {
-    if (!canEditAbout()) return;
+async function removeHomeGalleryImage() {
+    if (!canEditGallery()) return;
     const images = loadHomeGallery();
     if (!images.length) return;
     if (!window.confirm(L('Delete the current gallery image?', 'حذف الصورة الحالية من المعرض؟'))) return;
-    const removed = images.splice(galleryIndex, 1)[0];
-    saveHomeGallery(images);
-    if (removed) galleryCloudDelete(removed.id);
-    if (galleryIndex > images.length - 1) galleryIndex = Math.max(images.length - 1, 0);
+    const id = images[galleryIndex].id;
+    try {
+        const {error} = await supabaseClient.from('site_gallery').delete().eq('id',id).select('id').single();
+        if (error) throw error;
+    } catch (err) { galleryCloudWarn(err); return; }
+    galleryRequest++;
+    saveHomeGallery(loadHomeGallery().filter(g => g.id !== id));
+    galleryIndex = Math.min(galleryIndex,Math.max(loadHomeGallery().length - 1,0));
     renderHomeGallery();
     showToast(L('Image removed.', 'تم حذف الصورة.'), 'success');
 }
 
 // ================= RENDERING CATALOGS & DASHBOARDS =================
+let productAppliance = 'all';
+function catalogPicker(box,keys,selected,handler) {
+    if (!box) return;
+    box.innerHTML = keys.map(key => `
+        <button type="button" aria-pressed="${key === selected}" onclick="${handler}('${key}')"
+            class="rounded-xl px-4 py-3 text-xs font-bold transition ${key === selected ? 'bg-sky-600 text-white' : 'bg-slate-100 dark:bg-slate-800 hover:text-sky-500'}">
+            ${key === 'all' ? L('All products','كل المنتجات') : applianceLabel(key)}
+        </button>`).join('');
+}
+function selectProductAppliance(key) {
+    if (key !== 'all' && !availableAppliances().includes(key)) return;
+    productAppliance = key;
+    const input = document.getElementById('newProductAppliance');
+    if (input && key !== 'all') input.value = key;
+    renderProducts();
+}
+function catalogApplianceField(id,selected) {
+    if (!nonAcView()) return '';
+    return `<label class="flex items-center gap-3 text-xs font-semibold">
+        ${L('Appliance','الجهاز')}
+        <select id="${id}" required class="${CATALOG_INPUT_CLS} flex-1">
+            ${availableAppliances().map(key => `<option value="${key}" ${key === selected ? 'selected' : ''}>${applianceLabel(key)}</option>`).join('')}
+        </select></label>`;
+}
 function renderProducts() {
+    const types = availableAppliances();
+    if (!types.includes(productAppliance)) productAppliance = 'all';
+    catalogPicker(document.getElementById('productAppliances'), productFocusId || types.length < 2 ? [] : ['all',...types],productAppliance,'selectProductAppliance');
     renderCatalogForms();
     const canEdit = canManageAreas();
     const query = (document.getElementById('productSearch')?.value || '').toLowerCase();
@@ -3676,7 +3746,13 @@ function renderProducts() {
         </div>` : '';
     const filtered = productFocusId
         ? (focusedProduct ? [focusedProduct] : [])
-        : state.products.filter(p => String(p.name || '').toLowerCase().includes(query) || String(p.specs || '').toLowerCase().includes(query));
+        : state.products.filter(p => (productAppliance === 'all' || applianceOf(p) === productAppliance) &&
+            [p.name,p.specs,p.category,applianceLabel(applianceOf(p))].some(v => String(v || '').toLowerCase().includes(query)));
+    if (!filtered.length && !productFocusId) {
+        grid.innerHTML = `<p class="col-span-full py-8 text-center text-sm text-slate-500">${query ?
+            L('No matching products.', 'لا توجد منتجات مطابقة.') : L('No products yet.', 'لا توجد منتجات حتى الآن.')}</p>`;
+        return;
+    }
 
     grid.innerHTML = focusBanner + filtered.map(p => {
         const tr = (isAr && PRODUCT_TRANSLATIONS[p.id]) ? PRODUCT_TRANSLATIONS[p.id] : null;
@@ -3689,6 +3765,7 @@ function renderProducts() {
                 ${canEdit ? `<div class="flex items-center justify-end gap-2 px-4 pt-3"><button type="button" onclick="copyProductLink('${p.id}')" class="w-8 h-8 rounded-full bg-emerald-50 dark:bg-slate-800 text-emerald-600 hover:bg-emerald-500 hover:text-white flex items-center justify-center transition" title="${L('Copy direct link to this product', 'نسخ رابط مباشر لهذا المنتج')}"><i class="fa-solid fa-link text-xs"></i></button><button type="button" onclick="openEditProductModal('${p.id}')" class="w-8 h-8 rounded-full bg-sky-50 dark:bg-slate-800 text-sky-600 hover:bg-sky-500 hover:text-white flex items-center justify-center transition" title="${L('Edit product', 'تعديل المنتج')}"><i class="fa-solid fa-pen text-xs"></i></button><button type="button" onclick="removeProduct('${p.id}')" class="w-8 h-8 rounded-full bg-red-50 dark:bg-slate-800 text-red-500 hover:bg-red-500 hover:text-white flex items-center justify-center transition" title="${L('Remove product', 'حذف المنتج')}"><i class="fa-solid fa-trash-can text-xs"></i></button></div>` : ''}
                 <div class="p-5 space-y-2">
                     <span class="inline-block bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 text-[10px] font-bold px-2.5 py-1 rounded-full uppercase">${escapeHtml(tr ? tr.category : p.category)}</span>
+                    ${applianceBadge(p,true)}
                     <h3 class="font-bold text-base leading-snug">${escapeHtml(tr ? tr.name : p.name)}</h3>
                     <p class="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">${escapeHtml(tr ? tr.specs : (p.specs || ''))}</p>
                 </div>
@@ -3712,6 +3789,8 @@ let repairAppliance = 'ac';
 function selectRepairAppliance(key) {
     if (!availableAppliances().includes(key)) return;
     repairAppliance = key;
+    const input = document.getElementById('newServiceAppliance');
+    if (input) input.value = key;
     renderTechServices();
 }
 
@@ -3720,7 +3799,11 @@ function bookApplianceRepair() {
 }
 
 function renderTechServices() {
-    const applianceBooking = !serviceFocusId && repairAppliance !== 'ac';
+    const types = availableAppliances();
+    const focused = serviceFocusId ? state.services.find(x => x.id === serviceFocusId) : null;
+    if (focused) repairAppliance = applianceOf(focused);
+    if (!types.includes(repairAppliance)) repairAppliance = types[0];
+    const applianceBooking = repairAppliance !== 'ac';
     document.getElementById('repairInsuranceShortcut')?.classList.toggle('hidden',applianceBooking);
     const subtitle = document.querySelector('#view-tech-fix [data-i18n="tech_fix_subtitle"]');
     if (subtitle) subtitle.textContent = applianceBooking ?
@@ -3731,13 +3814,11 @@ function renderTechServices() {
     const isAr = state.currentLang === 'ar';
     const grid = document.getElementById('techServicesGrid');
     const picker = document.getElementById('repairAppliances');
-    picker.hidden = !!serviceFocusId;
-    picker.innerHTML = availableAppliances().map(key => `
-        <button type="button" aria-pressed="${key === repairAppliance}" onclick="selectRepairAppliance('${key}')"
-            class="rounded-xl px-3 py-3 text-xs font-bold transition ${key === repairAppliance ? 'bg-sky-600 text-white' : 'bg-slate-100 dark:bg-slate-800 hover:text-sky-500'}">
-            ${applianceLabel(key)}
-        </button>`).join('');
-    if (applianceBooking) {
+    picker.hidden = !!serviceFocusId || types.length < 2;
+    catalogPicker(picker,picker.hidden ? [] : types,repairAppliance,'selectRepairAppliance');
+    const listToShow = serviceFocusId ? (focused ? [focused] : []) :
+        state.services.filter(item => applianceOf(item) === repairAppliance);
+    if (applianceBooking && !serviceFocusId && !listToShow.length) {
         grid.innerHTML = `<div class="col-span-full flex flex-wrap items-center justify-between gap-4 rounded-2xl p-5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
             <div><h3 class="font-bold">${applianceLabel(repairAppliance)}</h3>
             <p class="text-sm mt-1 text-slate-500 dark:text-slate-400">${L('Book an on-site inspection. Pay the technician after the visit.', 'احجز زيارة للفحص وادفع للفني بعد الزيارة.')}</p></div>
@@ -3745,13 +3826,11 @@ function renderTechServices() {
         </div>`;
         return;
     }
-    const focused = serviceFocusId ? state.services.find(x => x.id === serviceFocusId) : null;
     const focusBanner = serviceFocusId ? `
         <div class="col-span-full flex flex-wrap items-center justify-between gap-3 bg-sky-50 dark:bg-slate-800 border border-sky-200 dark:border-slate-700 rounded-2xl px-5 py-3">
             <span class="text-xs font-bold text-slate-700 dark:text-slate-200">${focused ? L('Showing one service only', 'عرض خدمة واحدة فقط') : L('This service is not available.', 'هذه الخدمة غير متاحة.')}</span>
             <button type="button" onclick="navigateTo('tech-fix')" class="bg-sky-500 hover:bg-sky-600 text-white font-bold px-4 py-2 rounded-xl text-xs transition">${L('Show all services', 'عرض كل الخدمات')}</button>
         </div>` : '';
-    const listToShow = serviceFocusId ? (focused ? [focused] : []) : state.services;
     grid.innerHTML = focusBanner + listToShow.map(s => {
         const tr = (isAr && SERVICE_TRANSLATIONS[s.id]) ? SERVICE_TRANSLATIONS[s.id] : null;
         return `
@@ -3765,6 +3844,7 @@ function renderTechServices() {
                 ${canEdit ? `<div class="flex items-center justify-end gap-2 px-4 pt-3"><button type="button" onclick="copyServiceLink('${s.id}')" class="w-8 h-8 rounded-full bg-emerald-50 dark:bg-slate-800 text-emerald-600 hover:bg-emerald-500 hover:text-white flex items-center justify-center transition" title="${L('Copy direct link to this service', 'نسخ رابط مباشر لهذه الخدمة')}"><i class="fa-solid fa-link text-xs"></i></button><button type="button" onclick="openEditServiceModal('${s.id}')" class="w-8 h-8 rounded-full bg-sky-50 dark:bg-slate-800 text-sky-600 hover:bg-sky-500 hover:text-white flex items-center justify-center transition" title="${L('Edit service', 'تعديل الخدمة')}"><i class="fa-solid fa-pen text-xs"></i></button><button type="button" onclick="removeService('${s.id}')" class="w-8 h-8 rounded-full bg-red-50 dark:bg-slate-800 text-red-500 hover:bg-red-500 hover:text-white flex items-center justify-center transition" title="${L('Remove service', 'حذف الخدمة')}"><i class="fa-solid fa-trash-can text-xs"></i></button></div>` : ''}
                 <div class="p-5 space-y-2">
                     <span class="inline-block bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 text-[10px] font-bold px-2.5 py-1 rounded-full uppercase">${s.id === 's5' ? L('Insurance', 'تأمين') : L('Repair Service', 'خدمة صيانة')}</span>
+                    ${applianceBadge(s,true)}
                     <h3 class="font-bold text-base leading-snug">${escapeHtml(tr ? tr.name : s.name)}</h3>
                     <p class="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">${escapeHtml(tr ? tr.desc : (s.desc || ''))}</p>
                 </div>
@@ -3794,7 +3874,7 @@ function orderProductById(id) {
         showToast(L('This item is currently Out of Stock.', 'هذا المنتج نفدت كميته حالياً.'), 'error');
         return;
     }
-    openOrderCheckout(p.name, p.price, 'Product');
+    openOrderCheckout(p.name,p.price,'Product',applianceOf(p),p.id);
 }
 
 // Admin only: copies a link that opens the Repairs page with just this one service.
@@ -3848,8 +3928,7 @@ function bookServiceById(id) {
         openInsuranceModal();
         return;
     }
-    const type = s.id === 's5' ? 'Product' : 'Tech Fix Service';
-    openOrderCheckout(s.name, s.price, type);
+    openOrderCheckout(s.name,s.price,'Tech Fix Service',applianceOf(s),s.id);
 }
 
 function renderCatalogForms() {
@@ -3864,8 +3943,9 @@ function renderCatalogForms() {
             <form onsubmit="handleAddProductSubmit(event)" class="${CATALOG_CARD_CLS}">
                 <h3 class="font-bold text-sm flex items-center gap-2"><i class="fa-solid fa-plus text-sky-500"></i> ${L('Add New Product', 'إضافة منتج جديد')}</h3>
                 <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
-                    <input type="text" id="newProductName" required maxlength="80" placeholder="${L('Product name, e.g., Carrier 3 HP Split AC', 'اسم المنتج')}" class="${CATALOG_INPUT_CLS}">
-                    <input type="text" id="newProductCategory" list="productCategoryList" required maxlength="40" placeholder="${L('Category, e.g., Split AC', 'الفئة، مثال: تكييف سبليت')}" class="${CATALOG_INPUT_CLS}">
+                    ${catalogApplianceField('newProductAppliance',productAppliance)}
+                    <input type="text" id="newProductName" required maxlength="80" placeholder="${L('Product name', 'اسم المنتج')}" class="${CATALOG_INPUT_CLS}">
+                    <input type="text" id="newProductCategory" list="productCategoryList" required maxlength="40" placeholder="${L('Category', 'الفئة')}" class="${CATALOG_INPUT_CLS}">
                     <datalist id="productCategoryList"></datalist>
                     <input type="number" id="newProductPrice" required min="1" step="any" placeholder="${L('Price (EGP)', 'السعر (جنيه)')}" class="${CATALOG_INPUT_CLS}">
                     <label class="flex items-center gap-2 ${CATALOG_INPUT_CLS} cursor-pointer font-bold text-red-500"><input type="checkbox" id="newProductOutOfStock" class="accent-red-500"> ${L('Out of Stock', 'نفدت الكمية')}</label>
@@ -3886,7 +3966,8 @@ function renderCatalogForms() {
             <form onsubmit="handleAddServiceSubmit(event)" class="${CATALOG_CARD_CLS}">
                 <h3 class="font-bold text-sm flex items-center gap-2"><i class="fa-solid fa-plus text-sky-500"></i> ${L('Add New Service', 'إضافة خدمة جديدة')}</h3>
                 <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
-                    <input type="text" id="newServiceName" required maxlength="80" placeholder="${L('Service name, e.g., Split AC Deep Cleaning', 'اسم الخدمة')}" class="${CATALOG_INPUT_CLS}">
+                    ${catalogApplianceField('newServiceAppliance',repairAppliance)}
+                    <input type="text" id="newServiceName" required maxlength="80" placeholder="${L('Service name', 'اسم الخدمة')}" class="${CATALOG_INPUT_CLS}">
                     <input type="number" id="newServicePrice" required min="0" step="any" placeholder="${L('Price (EGP)', 'السعر (جنيه)')}" class="${CATALOG_INPUT_CLS}">
                     ${imagePickFieldHtml('newServiceImage', 'newServiceImagePreview', 'previewNewServiceImage')}
                     <textarea id="newServiceDesc" rows="2" maxlength="200" placeholder="${L('Short description', 'وصف مختصر')}" class="md:col-span-2 ${CATALOG_INPUT_CLS}"></textarea>
@@ -3915,12 +3996,15 @@ function handleAddProductSubmit(e) {
     const specs = clean(document.getElementById('newProductSpecs').value);
 
     if (!name || !category || !(price > 0)) { showToast(L('Please enter a name, category and a valid price.', 'يرجى إدخال الاسم والفئة وسعر صحيح.'), 'error'); return; }
-    if (state.products.some(p => String(p.name).toLowerCase() === name.toLowerCase())) { showToast(L(`"${name}" already exists.`, `"${name}" موجود بالفعل.`), 'error'); return; }
+    const appliance = document.getElementById('newProductAppliance')?.value || 'ac';
+    if (!inSection({appliance})) return;
+    if (state.products.some(p => applianceOf(p) === appliance && String(p.name).toLowerCase() === name.toLowerCase())) { showToast(L(`"${name}" already exists.`, `"${name}" موجود بالفعل.`), 'error'); return; }
 
-    state.products.push({ id: 'p' + Date.now(), name, category, price, specs, image, outOfStock: !!(document.getElementById('newProductOutOfStock') && document.getElementById('newProductOutOfStock').checked) });
+    state.products.push({ id: nonAcView() ? 'p-other-' + crypto.randomUUID() : 'p' + Date.now(), appliance, name, category, price, specs, image, outOfStock: !!document.getElementById('newProductOutOfStock')?.checked });
     saveState();
     e.target.reset();
     pendingNewProductImage = null;
+    if (nonAcView()) selectProductAppliance(appliance);
     const preview = document.getElementById('newProductImagePreview');
     if (preview) preview.innerHTML = '<i class="fa-solid fa-image"></i>';
     renderProducts();
@@ -3936,13 +4020,16 @@ function handleAddServiceSubmit(e) {
     const desc = clean(document.getElementById('newServiceDesc').value);
 
     if (!name || !(price >= 0) || document.getElementById('newServicePrice').value === '') { showToast(L('Please enter a name and a valid price.', 'يرجى إدخال الاسم وسعر صحيح.'), 'error'); return; }
-    if (state.services.some(s => String(s.name).toLowerCase() === name.toLowerCase())) { showToast(L(`"${name}" already exists.`, `"${name}" موجودة بالفعل.`), 'error'); return; }
+    const appliance = document.getElementById('newServiceAppliance')?.value || 'ac';
+    if (!inSection({appliance})) return;
+    if (state.services.some(s => applianceOf(s) === appliance && String(s.name).toLowerCase() === name.toLowerCase())) { showToast(L(`"${name}" already exists.`, `"${name}" موجودة بالفعل.`), 'error'); return; }
 
     const svcImage = pendingNewServiceImage || '';
-    state.services.push({ id: 's' + Date.now(), name, price, desc, image: svcImage });
+    state.services.push({ id: nonAcView() ? 's-other-' + crypto.randomUUID() : 's' + Date.now(), appliance, name, price, desc, image: svcImage });
     saveState();
     e.target.reset();
     pendingNewServiceImage = null;
+    if (nonAcView()) selectRepairAppliance(appliance);
     const preview = document.getElementById('newServiceImagePreview');
     if (preview) preview.innerHTML = '<i class="fa-solid fa-image"></i>';
     renderTechServices();
@@ -3980,6 +4067,10 @@ function loadPolicyOverrides() {
 }
 
 function getPolicyDefaults() {
+    if (nonAcView()) return {
+        title:t('nav_about'),subtitle:'',intro:'',fee:'',terms:[],voidTitle:'',voids:[],
+        notCoveredTitle:'',notCovered:[],whoTitle:t('who_we_are_title'),who:t('who_we_are_text')
+    };
     return {
         title: t('terms_title'),
         subtitle: t('terms_subtitle'),
@@ -4121,6 +4212,14 @@ function renderPolicies() {
         return;
     }
 
+    if (nonAcView() && !loadPolicyOverrides()[state.currentLang]?.title) {
+        box.innerHTML = `<div class="${cardCls}">
+            <h2 class="text-lg font-bold">${escapeHtml(p.title)}</h2>
+            <p>${L('No policies added yet.', 'لم تتم إضافة سياسات بعد.')}</p>
+            ${canEdit ? `<button type="button" class="rounded-xl bg-sky-600 text-white text-sm font-bold px-4 py-3" onclick="startPolicyEdit()">${L('Add policy','إضافة سياسة')}</button>` : ''}
+            </div>`;
+        return;
+    }
     const list = (items, cls, tag = 'ul', listCls = 'list-disc') => `
         <${tag} class="text-sm sm:text-base ${cls} leading-relaxed space-y-2.5 ${listCls} pr-5 rtl:pr-0 rtl:pl-5 pl-5">
             ${items.map(i => `<li>${escapeHtml(i)}</li>`).join('')}
@@ -4176,7 +4275,7 @@ function clearCheckoutErrors() {
 
 let pendingCheckoutOrder = null;
 
-function openOrderCheckout(title, price, type, appliance = 'ac') {
+function openOrderCheckout(title, price, type, appliance = 'ac', catalogId = null) {
     if (!inSection({appliance})) return;
     if (!state.currentUser) {
         showToast(state.currentLang === 'ar' ? 'يرجى تسجيل الدخول أولاً!' : 'Please login to place an order!', 'error');
@@ -4185,7 +4284,7 @@ function openOrderCheckout(title, price, type, appliance = 'ac') {
     }
 
     const isRepair = type === 'Tech Fix Service';
-    pendingCheckoutOrder = { title, price, type, isRepair, appliance };
+    pendingCheckoutOrder = { title, price, type, isRepair, appliance, catalogId };
 
     clearCheckoutErrors();
 
@@ -4496,8 +4595,10 @@ function submitOrderCheckout(e) {
     }
 
     const newOrder = {
-        id: createDateBasedId(isRepair ? 'REP' : 'ORD'),
-        ...(isRepair ? { appliance: pendingCheckoutOrder.appliance, productType: APPLIANCES[pendingCheckoutOrder.appliance][0] } : {}),
+        id: createDateBasedId(isRepair ? 'REP' : 'ORD',pendingCheckoutOrder.appliance),
+        appliance: pendingCheckoutOrder.appliance,
+        productType: APPLIANCES[pendingCheckoutOrder.appliance][0],
+        catalogId: pendingCheckoutOrder.catalogId,
         date: getLocalDateString(),
         userId: getCurrentUserId(),
         username: state.currentUser.username,
@@ -4550,7 +4651,7 @@ function createTaskFromOrder(order) {
     const isRepair = order.type === 'Tech Fix Service';
 
     const task = {
-        id: createDateBasedId('TSK'),
+        id: createDateBasedId('TSK',applianceOf(order)),
         title: `${isRepair ? 'Repair Request' : 'New Unit Order'}: ${order.itemTitle}`,
         // Deliberately no phone/WhatsApp number here — technicians get every
         // other detail about the job, but the client's number stays with
@@ -4823,37 +4924,51 @@ function renderCsRating(username) {
     return `<div class="flex items-center gap-1.5 pt-0.5">${renderStarRow(avg, 'text-xs')}<span class="text-[10px] text-slate-400 font-bold">${avg.toFixed(1)} (${rated.length})</span></div>`;
 }
 
-// ================= RATINGS & VIDEOS PAGE (own nav item, separate from About) =================
-function renderReviewsPage() {
-    if (videoFocusId) {
-        const ratingsBox = document.getElementById('aboutRatings');
-        if (ratingsBox) ratingsBox.innerHTML = '';
-    } else {
-        renderAboutRatings();
+// Shared public content stays out of the editable orders and catalog arrays.
+let reviewsRequest = 0;
+async function renderReviewsPage() {
+    const request = ++reviewsRequest;
+    const box = document.getElementById('aboutRatings');
+    const videos = document.getElementById('aboutVideos');
+    if (!box || !videos) return;
+    const user = state.currentUser?.id;
+    const section = cloud.section;
+    const current = () => request === reviewsRequest && getCurrentViewId() === 'reviews' &&
+        user === state.currentUser?.id && section === cloud.section;
+    const owner = JSON.stringify([user,section,videoFocusId]);
+    if (box.dataset.owner !== owner) {
+        box.dataset.owner = owner;
+        box.textContent = L('Loading reviews…','جارٍ تحميل التقييمات…');
+        videos.replaceChildren();
+        delete videos.dataset.content;
     }
-    renderAboutVideos();
+    try {
+        // A customer can come straight here after submitting feedback.
+        await syncService();
+        if (!current()) return;
+        const feed = await serviceRequest({action:'reviews',section});
+        if (!Array.isArray(feed?.ratings) || !Array.isArray(feed?.videos)) throw Error('Invalid reviews');
+        await prepareMedia({ca_about_videos:feed.videos});
+        if (!current()) return;
+        if (videoFocusId) box.replaceChildren();
+        else renderAboutRatings(feed.ratings);
+        // Preserve playback and partially filled forms across background refreshes.
+        const content = JSON.stringify(feed.videos);
+        if (videos.dataset.content !== content) {
+            renderAboutVideos(feed.videos);
+            videos.dataset.content = content;
+        }
+    } catch {
+        if (!current()) return;
+        box.innerHTML = '<button type="button" class="font-bold text-sky-600" onclick="renderReviewsPage()">' +
+            L('Could not load reviews. Try again','تعذر تحميل التقييمات. حاول مرة أخرى') + '</button>';
+    }
 }
 
-// Every rating customers have left, newest first.
-function getAllRatings() {
-    state.allOrders = JSON.parse(appStorage.getItem('ca_orders')) || state.allOrders;
-    return state.orders
-        .filter(o => o.customerFeedback && !o.customerFeedback.hidden && typeof o.customerFeedback.rating === 'number')
-        .map(o => ({
-            orderId: o.id,
-            rating: o.customerFeedback.rating,
-            message: o.customerFeedback.message || '',
-            name: String(o.customerName || o.username || '').trim().split(/\s+/)[0],
-            date: o.customerFeedback.submittedAt || o.customerFeedback.submittedDate
-        }))
-        .sort((a, b) => new Date(b.date) - new Date(a.date));
-}
-
-function renderAboutRatings() {
+function renderAboutRatings(ratings) {
     const box = document.getElementById('aboutRatings');
     if (!box) return;
 
-    const ratings = getAllRatings();
     const count = ratings.length;
     const average = count ? ratings.reduce((sum, r) => sum + r.rating, 0) / count : 0;
 
@@ -4890,11 +5005,11 @@ function renderAboutRatings() {
                 <div class="flex items-center justify-between gap-3 flex-wrap">
                     <div class="flex items-center gap-2">
                         ${renderStarRow(r.rating, 'text-xs')}
-                        <span class="text-xs font-bold">${escapeHtml(r.name || L('Customer', 'عميل'))}</span>
+                        <span class="text-xs font-bold">${L('Customer', 'عميل')}</span>
                     </div>
                     <div class="flex items-center gap-3 shrink-0">
                         <span class="text-[10px] text-slate-400">${escapeHtml(formatDateTime(r.date))}</span>
-                        ${canModerate ? `<button onclick="removeRating('${r.orderId}')" class="text-xs text-red-500 hover:text-red-600" title="${L('Delete rating', 'حذف التقييم')}"><i class="fa-solid fa-trash-can"></i></button>` : ''}
+                        ${canModerate && r.source ? `<button type="button" data-id="${escapeHtml(r.orderId)}" data-source="${r.source}" onclick="moderateReview(this,'rating')" class="text-xs text-red-500 hover:text-red-600" title="${L('Hide rating', 'إخفاء التقييم')}"><i class="fa-solid fa-trash-can"></i></button>` : ''}
                     </div>
                 </div>
                 ${r.message ? `<p class="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">${escapeHtml(r.message)}</p>` : ''}
@@ -4927,26 +5042,24 @@ function canEditAbout() {
     return canManageAreas();
 }
 
-// Lets the head admin / admin remove a bad/abusive rating from the public Ratings page.
-// This clears the feedback off the underlying order — the order itself is kept.
-function removeRating(orderId) {
-    if (!canEditAbout()) {
-        showToast(L('Only admins can moderate ratings.', 'التقييمات متاحة للتعديل من المسؤولين فقط.'), 'error');
-        return;
-    }
-    if (!confirm(L('Delete this rating? This cannot be undone.', 'حذف هذا التقييم؟ لا يمكن التراجع عن هذا الإجراء.'))) return;
-
-    state.allOrders = JSON.parse(appStorage.getItem('ca_orders')) || state.allOrders;
-    const order = state.orders.find(o => o.id === orderId);
-    if (order && order.customerFeedback) {
-        // Soft delete: hidden from the public Ratings page, kept on the order
-        // so it still shows (with a "Removed" badge) in the admin dashboard records.
-        order.customerFeedback.hidden = true;
-        order.customerFeedback.hiddenAt = new Date().toISOString();
-    }
-    saveState();
-    showToast(L('Rating hidden from the public page — kept in admin records.', 'تم إخفاء التقييم من الصفحة العامة — وبقي محفوظاً في سجلات الإدارة.'), 'success');
-    renderAboutRatings();
+async function moderateReview(button,kind) {
+    if (!canEditAbout() || button.disabled) return;
+    const {source,id} = button.dataset;
+    if (!confirm(kind === 'video' ? L('Remove this video?', 'حذف هذا الفيديو؟') :
+        L('Hide this rating from the public page?', 'إخفاء هذا التقييم من الصفحة العامة؟'))) return;
+    button.disabled = true;
+    try {
+        await syncService();
+        const result = await serviceRequest({action:'moderate',kind,id,source,section:cloud.section});
+        if (!result.ok) throw Error('Not saved');
+        if (kind === 'video' && button.dataset.local) videoDbDelete(button.dataset.local).catch(() => {});
+        showToast(kind === 'video' ? L('Video removed.', 'تم حذف الفيديو.') :
+            L('Rating hidden. Feedback kept in admin records.', 'تم إخفاء التقييم والاحتفاظ به في سجلات الإدارة.'),'success');
+        if (source === cloud.section) await syncService(true);
+        if (getCurrentViewId() === 'reviews') await renderReviewsPage();
+    } catch {
+        showToast(L('Could not save the change. Try again.', 'تعذر حفظ التغيير. حاول مرة أخرى.'),'error');
+    } finally { button.disabled = false; }
 }
 
 // Turns a pasted link into something we can embed. Returns null if we don't support it.
@@ -4958,7 +5071,7 @@ function getVideoEmbed(url) {
     if (m) return { kind: 'iframe', platform: 'vimeo', src: `https://player.vimeo.com/video/${m[1]}` };
     m = u.match(/drive\.google\.com\/file\/d\/([\w-]+)/);
     if (m) return { kind: 'iframe', platform: 'drive', src: `https://drive.google.com/file/d/${m[1]}/preview` };
-    if (/^https?:\/\/\S+\.(mp4|webm|ogg)(\?\S*)?$/i.test(u)) return { kind: 'file', platform: 'file', src: u };
+    if (/^https?:\/\/\S+\.(mp4|webm|ogg|mov|m4v|ogv|mkv)(\?\S*)?$/i.test(u)) return { kind: 'file', platform: 'file', src: u };
     if (/^data:video\//i.test(u)) return { kind: 'file', platform: 'file', src: u };
     m = u.match(/^idb:(\S+)$/);
     if (m) return { kind: 'file', platform: 'idb', idbId: m[1], src: '' };
@@ -5001,13 +5114,11 @@ function loadYoutubePlayer(videoKey, videoId) {
     slot.innerHTML = `<iframe src="https://www.youtube-nocookie.com/embed/${videoId}?autoplay=1&rel=0" title="YouTube video" class="w-full h-full" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" allowfullscreen referrerpolicy="strict-origin-when-cross-origin"></iframe>`;
 }
 
-function renderAboutVideos() {
+function renderAboutVideos(allVideos) {
     const box = document.getElementById('aboutVideos');
     if (!box) return;
 
-    state.aboutVideos = loadAboutVideos();
     const canEdit = canEditAbout();
-    const allVideos = state.aboutVideos;
     const videos = videoFocusId ? allVideos.filter(v => v.id === videoFocusId) : allVideos;
 
     // Visitors only see this section once there is something to watch.
@@ -5051,7 +5162,7 @@ function renderAboutVideos() {
                     <div class="flex items-center gap-3 shrink-0">
                         ${safeUrl && !(embed && (embed.kind === 'file' || embed.platform === 'idb')) ? `<a href="${safeUrl}" target="_blank" rel="noopener noreferrer" class="text-[11px] font-bold text-sky-500 hover:underline">${L('Open', 'فتح')} <i class="fa-solid fa-arrow-up-right-from-square text-[9px]"></i></a>` : ''}
                         ${canEdit ? `<button onclick="copyVideoLink('${v.id}')" class="text-[11px] font-bold text-slate-500 hover:text-sky-500 inline-flex items-center gap-1" title="${L('Generate video link', 'إنشاء رابط الفيديو')}"><i class="fa-solid fa-link"></i> ${L('Link', 'رابط')}</button>` : ''}
-                        ${canEdit ? `<button onclick="removeAboutVideo('${v.id}')" class="text-xs text-red-500 hover:text-red-600" title="${L('Remove video', 'حذف الفيديو')}"><i class="fa-solid fa-trash-can"></i></button>` : ''}
+                        ${canEdit && v.source ? `<button type="button" data-id="${escapeHtml(v.id)}" data-source="${v.source}" data-local="${escapeHtml(embed?.idbId || '')}" onclick="moderateReview(this,'video')" class="text-xs text-red-500 hover:text-red-600" title="${L('Remove video', 'حذف الفيديو')}"><i class="fa-solid fa-trash-can"></i></button>` : ''}
                     </div>
                 </div>
             </div>
@@ -5084,9 +5195,7 @@ function renderAboutVideos() {
 
 }
 
-// ---- Local video files ----
-// The picked file is kept as a Blob in IndexedDB (no 5 MB localStorage limit). When the cloud is
-// connected it is uploaded to Supabase Storage instead, so every device can play it.
+// Read previously saved device-only videos. New public links require a cloud upload.
 const VIDEO_DB_NAME = 'ca_media';
 const VIDEO_STORE = 'videos';
 const VIDEO_MAX_BYTES = 500 * 1024 * 1024;
@@ -5111,7 +5220,6 @@ async function videoDbRun(mode, fn) {
         tx.onerror = tx.onabort = () => { db.close(); reject(tx.error); };
     });
 }
-const videoDbPut = (id, blob) => videoDbRun('readwrite', st => st.put(blob, id));
 const videoDbGet = id => videoDbRun('readonly', st => st.get(id));
 const videoDbDelete = id => videoDbRun('readwrite', st => st.delete(id));
 
@@ -5128,8 +5236,10 @@ function hydrateLocalVideos(root) {
 }
 
 function previewAboutVideoFile(event) {
+    pendingAboutVideoFile = null;
     const file = event.target.files && event.target.files[0];
     const nameBox = document.getElementById('aboutVideoFileName');
+    if (nameBox) nameBox.textContent = '';
     if (!file) return;
     const looksLikeVideo = (file.type && file.type.startsWith('video/')) || VIDEO_EXT_RE.test(file.name);
     if (!looksLikeVideo) {
@@ -5161,53 +5271,25 @@ async function handleAddVideoSubmit(e) {
     const btn = e.target.querySelector('button[type="submit"]');
     if (btn) { btn.disabled = true; btn.classList.add('opacity-60'); }
 
-    const id = createDateBasedId('VID');
-    let url = null;
-
-    // 1) Cloud upload (visible on every device)
+    const section = cloud.section;
+    const id = crypto.randomUUID();
     try {
-        if (typeof supabaseClient !== 'undefined' && supabaseClient && cloud && cloud.ready && file.size <= 50 * 1024 * 1024) {
-            const ext = ((file.name.match(/\.(\w+)$/) || [])[1] || 'mp4').toLowerCase();
-            const path = `videos/${Date.now()}-${Math.random().toString(36).slice(2, 8)}.${ext}`;
-            const { error } = await supabaseClient.storage.from(CLOUD_BUCKET).upload(path, file, { contentType: file.type || 'video/mp4', upsert: false });
-            if (!error) { url = mediaPrefix + path; await prepareMedia({ca_about_videos:[{url}]}); }
-        }
-    } catch (err) { /* fall back to this device */ }
-
-    // 2) Local copy on this device
-    if (!url) {
-        try {
-            await videoDbPut(id, file);
-            url = 'idb:' + id;
-        } catch (err) {
-            showToast(L('Could not save the video on this device.', 'تعذر حفظ الفيديو على هذا الجهاز.'), 'error');
-            if (btn) { btn.disabled = false; btn.classList.remove('opacity-60'); }
-            return;
-        }
+        const ext = (file.name.match(VIDEO_EXT_RE)?.[1] || 'mp4').toLowerCase();
+        const path = `videos/${nonAcView() ? 'other/' : ''}${id}.${ext}`;
+        const {error} = await supabaseClient.storage.from(CLOUD_BUCKET).upload(path,file,{contentType:file.type || 'video/mp4',upsert:false});
+        if (error || !cloud.ready || section !== cloud.section || cloud.switching) throw Error('Upload interrupted');
+        state.aboutVideos = [...loadAboutVideos(),{id,title,url:mediaPrefix + path,addedAt:new Date().toISOString()}];
+        appStorage.setItem('ca_about_videos',JSON.stringify(state.aboutVideos));
+        await syncService();
+        pendingAboutVideoFile = null;
+        showToast(L('Video added.', 'تمت إضافة الفيديو.'), 'success');
+        if (getCurrentViewId() === 'reviews') await renderReviewsPage();
+    } catch {
+        showToast(L('Video upload could not be confirmed. Check the page before retrying.',
+            'تعذر تأكيد رفع الفيديو. راجع الصفحة قبل إعادة المحاولة.'),'error');
+    } finally {
+        if (btn) { btn.disabled = false; btn.classList.remove('opacity-60'); }
     }
-
-    state.aboutVideos = loadAboutVideos();
-    state.aboutVideos.push({ id, title, url, addedBy: state.currentUser.username, addedAt: new Date().toISOString() });
-    saveState();
-    pendingAboutVideoFile = null;
-    showToast(url.startsWith('idb:')
-        ? L('Video added (saved on this device).', 'تمت إضافة الفيديو (محفوظ على هذا الجهاز).')
-        : L('Video added.', 'تمت إضافة الفيديو.'), 'success');
-    renderAboutVideos();
-}
-
-function removeAboutVideo(videoId) {
-    if (!canEditAbout()) {
-        showToast(L('Only admins can edit this section.', 'هذا القسم للمسؤولين فقط.'), 'error');
-        return;
-    }
-    if (!confirm(L('Remove this video?', 'حذف هذا الفيديو؟'))) return;
-    const gone = loadAboutVideos().find(v => v.id === videoId);
-    if (gone && String(gone.url).startsWith('idb:')) videoDbDelete(gone.url.slice(4)).catch(() => {});
-    state.aboutVideos = loadAboutVideos().filter(v => v.id !== videoId);
-    saveState();
-    showToast(L('Video removed.', 'تم حذف الفيديو.'), 'success');
-    renderAboutVideos();
 }
 
 // ================= CONTACT PAGE (editable by head admin & admin) =================
@@ -12173,12 +12255,10 @@ function scanPlate(id, slot, image, enhance = false, onlyMissing = false) {
         applyLanguage();
         renderAuthBox();
         renderServiceSwitcher();
-        if (!nonAcView()) {
-            renderHomeGallery();
-            renderProducts();
-            renderTechServices();
-            renderPolicies();
-        }
+        renderHomeGallery();
+        renderTechServices();
+        renderProducts();
+        renderPolicies();
         applyRoleBasedNav();
         refreshQuickNav(getCurrentViewId());
         applySiteRename();
@@ -12221,21 +12301,9 @@ function scanPlate(id, slot, image, enhance = false, onlyMissing = false) {
         if (insuranceNav) insuranceNav.classList.toggle('hidden', !(isTopAdmin(role) || isCustomerServices));
         const paymentsNav = document.getElementById('nav-payments');
         if (paymentsNav) paymentsNav.classList.toggle('hidden', !(isTopAdmin(role) || isCustomerServices));
-        for (const id of ['home','about','reviews','products','tech-fix','contact']) {
-            const nav = document.getElementById('nav-' + id);
-            if (nav && nonAcView()) nav.classList.add('hidden');
-        }
         if (nonAcView()) {
-            document.title = 'Cooling Art';
-            const areas = document.getElementById('adminAreasSection');
-            if (areas && isTopAdmin(role)) {
-                document.getElementById('view-admin-dashboard').appendChild(areas);
-                renderAreasManager();
-            }
             botDismissNudge();
             for (const id of ['contactBotPanel','contactBotBtn']) document.getElementById(id)?.remove();
-            document.querySelector('footer')?.setAttribute('hidden','');
-            if (dashNav && !isTechnician) dashNav.classList.remove('hidden');
         }
         updatePaymentsBadge();
         if (typeof updateChatsBadge === 'function') updateChatsBadge();
@@ -12254,6 +12322,8 @@ function scanPlate(id, slot, image, enhance = false, onlyMissing = false) {
     async function bootstrapCoolingArt() {
         if (window.__coolingArtBootstrapped) return;
         window.__coolingArtBootstrapped = true;
+        cleanContent = document.createDocumentFragment();
+        for (const el of document.querySelectorAll('#appMain > :not(#serviceSwitcher)')) cleanContent.append(el.cloneNode(true));
         try { await restoreSession(); } finally { document.documentElement.classList.remove('resuming'); }
         setInterval(checkLateTasks, 10000);
         setInterval(checkTechNotifications, 10000);
@@ -12391,6 +12461,7 @@ function scanPlate(id, slot, image, enhance = false, onlyMissing = false) {
             <button onclick="closeDynamicModal()" class="text-slate-400 hover:text-slate-600 dark:hover:text-white"><i class="fa-solid fa-xmark text-lg"></i></button>
         </div>
         <div class="space-y-3 text-xs">
+            ${catalogApplianceField('editProdAppliance',applianceOf(p))}
             <div>${EDIT_LBL(t('item_details'))}<input type="text" id="editProdName" value="${escapeHtml(p.name)}" class="${EDIT_INPUT_CLS}"></div>
             <div>${EDIT_LBL(L('Category', 'الفئة'))}<input type="text" id="editProdCategory" value="${escapeHtml(p.category || '')}" class="${EDIT_INPUT_CLS}"></div>
             <div>${EDIT_LBL(t('price_egp'))}<input type="number" id="editProdPrice" min="0" step="any" value="${Number(p.price) || 0}" class="${EDIT_INPUT_CLS}"></div>
@@ -12417,6 +12488,8 @@ function scanPlate(id, slot, image, enhance = false, onlyMissing = false) {
             showToast(L('Please enter a valid name and price.', 'يرجى إدخال اسم وسعر صحيحين.'), 'error');
             return;
         }
+        p.appliance = document.getElementById('editProdAppliance')?.value || 'ac';
+        if (nonAcView()) productAppliance = p.appliance;
         p.name = name;
         p.category = document.getElementById('editProdCategory').value.trim() || p.category;
         p.price = price;
@@ -12440,6 +12513,7 @@ function scanPlate(id, slot, image, enhance = false, onlyMissing = false) {
             <button onclick="closeDynamicModal()" class="text-slate-400 hover:text-slate-600 dark:hover:text-white"><i class="fa-solid fa-xmark text-lg"></i></button>
         </div>
         <div class="space-y-3 text-xs">
+            ${catalogApplianceField('editSvcAppliance',applianceOf(s))}
             <div>${EDIT_LBL(t('item_details'))}<input type="text" id="editSvcName" value="${escapeHtml(s.name)}" class="${EDIT_INPUT_CLS}"></div>
             <div>${EDIT_LBL(t('price_egp'))}<input type="number" id="editSvcPrice" min="0" step="any" value="${Number(s.price) || 0}" class="${EDIT_INPUT_CLS}"></div>
             ${imagePickFieldHtml('editSvcImage', 'editSvcImagePreview', 'previewEditSvcImage', s.image)}
@@ -12459,6 +12533,8 @@ function scanPlate(id, slot, image, enhance = false, onlyMissing = false) {
             showToast(L('Please enter a valid name and price.', 'يرجى إدخال اسم وسعر صحيحين.'), 'error');
             return;
         }
+        s.appliance = document.getElementById('editSvcAppliance')?.value || 'ac';
+        repairAppliance = s.appliance;
         s.name = name;
         s.price = price;
         s.image = pendingEditSvcImage || '';

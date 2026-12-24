@@ -166,7 +166,7 @@
 
     <nav id="quickNav" hidden aria-label="Quick links">
         <button data-view="home" data-en="Home" data-ar="الرئيسية" onclick="goBrandHome()"><i class="fa-solid fa-house"></i><span></span></button>
-        <button data-view="products" data-en="AC units" data-ar="التكييفات" onclick="navigateTo('products')"><i class="fa-solid fa-wind"></i><span></span></button>
+        <button data-view="products" data-en="Products" data-ar="المنتجات" onclick="navigateTo('products')"><i class="fa-solid fa-box"></i><span></span></button>
         <button data-view="tech-fix" data-en="Repair" data-ar="الصيانة" onclick="navigateTo('tech-fix')"><i class="fa-solid fa-screwdriver-wrench"></i><span></span></button>
         <button data-en="Chat" data-ar="المحادثة" onclick="toggleContactBot()"><i class="fa-solid fa-headset"></i><span></span></button>
     </nav>
@@ -184,13 +184,13 @@
             <div id="homeBar"
                 class="home-bleed bg-gradient-to-r from-sky-900 via-slate-900 to-sky-950 text-white border-t border-sky-800/40 px-3 sm:px-6 lg:px-12 py-2 flex flex-col md:flex-row md:items-center justify-between gap-2 md:gap-4">
                 <h1 class="text-sm sm:text-lg font-extrabold tracking-tight leading-tight text-center md:text-start">
-                    <span data-i18n="hero_title_1">Mastering the Art of </span><span
+                    <span data-i18n="hero_title_1">Cooling Art </span><span
                         class="text-transparent bg-clip-text bg-gradient-to-r from-sky-400 to-cyan-300"
-                        data-i18n="hero_title_2">Pure Cooling.</span>
+                        data-i18n="hero_title_2">Appliance Sales &amp; Repair</span>
                 </h1>
                 <div class="grid grid-cols-3 md:flex gap-2 shrink-0">
                     <button onclick="navigateTo('products')"
-                        class="bg-sky-500 hover:bg-sky-600 text-white font-extrabold px-3 sm:px-4 py-2 rounded-xl text-[10px] sm:text-[11px] uppercase tracking-wide transition text-center justify-center inline-flex items-center gap-1.5 whitespace-nowrap"><i class="fa-solid fa-wind"></i><span data-i18n="btn_explore_ac">Explore AC Units</span></button>
+                        class="bg-sky-500 hover:bg-sky-600 text-white font-extrabold px-3 sm:px-4 py-2 rounded-xl text-[10px] sm:text-[11px] uppercase tracking-wide transition text-center justify-center inline-flex items-center gap-1.5 whitespace-nowrap"><i class="fa-solid fa-box"></i><span data-i18n="btn_explore_ac">Products</span></button>
                     <button onclick="openInsuranceModal()"
                         class="bg-gradient-to-r from-cyan-500 to-sky-600 hover:from-cyan-600 hover:to-sky-700 text-white font-extrabold px-3 sm:px-4 py-2 rounded-xl text-[10px] sm:text-[11px] uppercase tracking-wide transition text-center justify-center inline-flex items-center gap-1.5 whitespace-nowrap">
                         <i class="fa-solid fa-shield-heart text-sky-200"></i><span
@@ -222,6 +222,7 @@
                 </div>
             </div>
 
+            <div id="productAppliances" class="flex flex-wrap gap-2"></div>
             <div id="adminProductFormBox"></div>
 
             <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6" id="productsGrid">
@@ -1398,7 +1399,7 @@
                     <label class="text-[11px] font-bold text-slate-500 uppercase block mb-1.5"
                         data-i18n="th_details">Message
                         (optional)</label>
-                    <textarea id="feedbackMessageInput" rows="3" placeholder="Anything you'd like to add..."
+                    <textarea id="feedbackMessageInput" rows="3" maxlength="2000" placeholder="Anything you'd like to add..."
                         class="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-sky-500"></textarea>
                 </div>
                 <button onclick="submitCustomerFeedback()"
@@ -1529,6 +1530,6 @@
         style="display:none; width:0; height:0; border:0;"></iframe>
 
     <!-- APP ENGINE SCRIPT -->
-    <script src="js/script.js?v=services2" defer></script>
+    <script src="js/script.js?v=shared-reviews1" defer></script>
 </body>
 </html>
