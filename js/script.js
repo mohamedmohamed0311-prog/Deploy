@@ -16,7 +16,7 @@ const CLOUD_SYNC_KEYS = [
     'ca_users', 'ca_products', 'ca_services', 'ca_orders', 'ca_tasks', 'ca_areas',
     'ca_about_videos', 'ca_revenue_reset_baseline', 'ca_contact', 'ca_policies',
     'ca_cs_chats', 'ca_cs_counter', 'ca_custom_jobs', 'ca_live_locations', 'ca_customer_folders',
-    'ca_import_ledger'
+    'ca_import_ledger', 'ca_booking_areas'
 ];
 const CLOUD_POLL_MS = 5000;
 const CLOUD_MEDIA_LIMIT = 150 * 1024; // data: URLs bigger than this go to Supabase Storage
@@ -2949,13 +2949,15 @@ function openTranslateNotice() {
 }
 
 // includeOther = true adds the "Other Area" choice (used by product orders only).
-function getLocationOptionsHtml(selectedLocation = '', includeOther = false) {
-    const names = (state.areas || []).map(a => a.name);
+function getLocationOptionsHtml(selectedLocation = '', includeOther = false, appliance = 'ac') {
+    const areas = (appliance !== 'ac' && cloudParse(appStorage.getItem('ca_booking_areas'))) || state.areas || [];
+    const names = areas.map(a => a.name);
     if (includeOther) names.push(OTHER_AREA);
     return [`<option value="">${t('select_location_default', 'Select location...')}</option>`]
         .concat(names.map(location => {
             const selected = location === selectedLocation ? 'selected' : '';
-            return `<option value="${escapeHtml(location)}" ${selected}>${escapeHtml(getLocationLabel(location))}</option>`;
+            const label = state.currentLang === 'ar' && areas.find(a => a.name === location)?.nameAr;
+            return `<option value="${escapeHtml(location)}" ${selected}>${escapeHtml(label || getLocationLabel(location))}</option>`;
         }))
         .join('');
 }
@@ -3718,6 +3720,11 @@ function bookApplianceRepair() {
 }
 
 function renderTechServices() {
+    const applianceBooking = !serviceFocusId && repairAppliance !== 'ac';
+    document.getElementById('repairInsuranceShortcut')?.classList.toggle('hidden',applianceBooking);
+    const subtitle = document.querySelector('#view-tech-fix [data-i18n="tech_fix_subtitle"]');
+    if (subtitle) subtitle.textContent = applianceBooking ?
+        L('Choose your appliance to book a repair.', 'اختر نوع الجهاز لحجز الصيانة.') : t('tech_fix_subtitle');
     renderAreasManager();
     renderCatalogForms();
     const canEdit = canManageAreas();
@@ -3730,7 +3737,7 @@ function renderTechServices() {
             class="rounded-xl px-3 py-3 text-xs font-bold transition ${key === repairAppliance ? 'bg-sky-600 text-white' : 'bg-slate-100 dark:bg-slate-800 hover:text-sky-500'}">
             ${applianceLabel(key)}
         </button>`).join('');
-    if (!serviceFocusId && repairAppliance !== 'ac') {
+    if (applianceBooking) {
         grid.innerHTML = `<div class="col-span-full flex flex-wrap items-center justify-between gap-4 rounded-2xl p-5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
             <div><h3 class="font-bold">${applianceLabel(repairAppliance)}</h3>
             <p class="text-sm mt-1 text-slate-500 dark:text-slate-400">${L('Book an on-site inspection. Pay the technician after the visit.', 'احجز زيارة للفحص وادفع للفني بعد الزيارة.')}</p></div>
@@ -4200,7 +4207,7 @@ function openOrderCheckout(title, price, type, appliance = 'ac') {
 
     // Repair bookings: only the real service areas (no "Other Area").
     // Product orders: service areas + "Other Area" (customer types their own place).
-    if (locationSelect) locationSelect.innerHTML = getLocationOptionsHtml('', !isRepair);
+    if (locationSelect) locationSelect.innerHTML = getLocationOptionsHtml('', !isRepair, appliance);
     if (form) form.reset();
     resetLocationShareUi();
     if (itemBox) itemBox.innerText = title;
@@ -12220,6 +12227,11 @@ function scanPlate(id, slot, image, enhance = false, onlyMissing = false) {
         }
         if (nonAcView()) {
             document.title = 'Cooling Art';
+            const areas = document.getElementById('adminAreasSection');
+            if (areas && isTopAdmin(role)) {
+                document.getElementById('view-admin-dashboard').appendChild(areas);
+                renderAreasManager();
+            }
             botDismissNudge();
             for (const id of ['contactBotPanel','contactBotBtn']) document.getElementById(id)?.remove();
             document.querySelector('footer')?.setAttribute('hidden','');
