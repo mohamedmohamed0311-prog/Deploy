@@ -16,7 +16,7 @@ const CLOUD_SYNC_KEYS = [
     'ca_users', 'ca_products', 'ca_services', 'ca_orders', 'ca_tasks', 'ca_areas',
     'ca_about_videos', 'ca_revenue_reset_baseline', 'ca_contact', 'ca_policies',
     'ca_cs_chats', 'ca_cs_counter', 'ca_custom_jobs', 'ca_live_locations', 'ca_customer_folders',
-    'ca_import_ledger', 'ca_booking_areas'
+    'ca_daily_collections', 'ca_import_ledger', 'ca_booking_areas'
 ];
 const CLOUD_POLL_MS = 5000;
 const CLOUD_MEDIA_LIMIT = 150 * 1024; // data: URLs bigger than this go to Supabase Storage
@@ -218,16 +218,21 @@ function renderServiceSwitcher() {
 // Only replace the view content. Keep the header, menu, switcher and route in place.
 let cleanContent;
 function resetSectionViews() {
+    closeDynamicModal();
+    document.getElementById('contactBotPanel')?.classList.add('hidden');
+    botDismissNudge();
+    botStep = 'closed';
+    botChatId = null;
     stopHomeGalleryTimer();
     clearTimeout(gallerySnapTimeout);
     if (liveMap) liveMap.remove();
     liveMap = liveMapTiles = null;
     liveMapFitted = false;
-    for (const cache of [liveMapMarkers,insuranceUi,repairPhotoCache]) {
+    for (const cache of [liveMapMarkers,warrantyUi,repairPhotoCache]) {
         for (const key of Object.keys(cache)) delete cache[key];
     }
     for (const set of [expandedOrderFolders,expandedOrderRows,expandedCustomerFolders,expandedLaborUsers,
-                       plateScans,plateFailures,plateReports,viewerScans,photoSelections]) set.clear();
+                       photoSelections]) set.clear();
     taskBoardSignature = csWindowKey = arabiQuery = paymentTechSearch = paymentTechAssignee = '';
     activeTaskCounter = activeWorkloadTech = arabiLastResult = intakeLastResult = csSelectedChatId = null;
     csFilters = {q:'',rating:'all',agent:'all',closer:'all',from:'',to:''};
@@ -263,7 +268,6 @@ async function switchService(section) {
         if (location.hash !== '#' + view) history.replaceState({view},'', '#' + view);
         renderApp();
         navigateTo(view,true);
-        if (!nonAcView()) initContactBot();
     } catch {
         // Recover from a rendering failure without ever leaving stale content visible.
         if (cloud.section === section) { document.body.hidden = true; location.reload(); }
@@ -305,9 +309,9 @@ function mergeCsChat(a, b) {
     return out;
 }
 
-// Insurance: two devices may record different months for the same customer. Keep every month,
+// Warranty: two devices may record different months for the same customer. Keep every month,
 // and when both touched the same month the newest change wins.
-function mergeInsurance(a, b) {
+function mergeWarranty(a, b) {
     if (!a) return b;
     if (!b) return a;
     const newer = String(a.updatedAt || '') >= String(b.updatedAt || '') ? a : b;
@@ -347,7 +351,7 @@ function cloudMergeById(remote, local, deletedSet, key) {
         const remoteById = new Map(remote.map(i => [i.id, i]));
         local.forEach(l => {
             const r = remoteById.get(l.id);
-            if (r && (l.insurance || r.insurance)) l.insurance = mergeInsurance(l.insurance, r.insurance);
+            if (r && (l.warranty || r.warranty)) l.warranty = mergeWarranty(l.warranty, r.warranty);
         });
     }
     // Tasks: a stale copy (flag `true` or no photo) must never wipe a repair photo link that is already in the cloud.
@@ -537,7 +541,7 @@ const INITIAL_TECH_SERVICES = [
     { id: 's2', name: 'Full Freon Gas Refill (R410A / R22)', price: 850, desc: 'Complete pressure check, leak detection, and full gas pressure recharge.' },
     { id: 's3', name: 'Deep Chemical Duct & Coil Wash', price: 500, desc: 'Pressure jet wash, antibacterial filter treatment, and drainage unblocking.' },
     { id: 's4', name: 'Complete AC Dismantle & Re-Installation', price: 1200, desc: 'Professional relocation including copper pipe insulation and testing.' },
-    { id: 's5', name: 'Cooling Art Protection Insurance', price: 100, desc: 'Monthly protection plan covering breakdowns, electrical failures and Freon gas leaks — 100 EGP per month for up to two years. Pay via InstaPay or Vodafone Cash.' }
+    { id: 's5', name: 'PROMEX Warranty', price: 100, desc: 'Monthly protection plan covering breakdowns, electrical failures and Freon gas leaks — 100 EGP per month for up to two years. Pay via InstaPay or Vodafone Cash.' }
 ];
 
 // Special option shown ONLY on product orders. When picked, the customer types
@@ -731,8 +735,37 @@ function getPhaseLabel(phase) {
     return L(p[0], p[1]);
 }
 
+const ARABI_DISPOSITIONS = [
+    {key:'arabiWithdrawn', en:'Withdrawn by Arabi', ar:'سُحب بواسطة العربي', icon:'fa-arrow-right-from-bracket', color:'text-orange-600'},
+    {key:'arabiRequested', en:'Customer requested an Arabi technician', ar:'العميل طلب فني العربي', icon:'fa-user-gear', color:'text-indigo-500'}
+];
+function regularOpen(task) { return task.status !== 'Done' && !task.arabiDisposition; }
+function dispositionLabel(task) {
+    const def = ARABI_DISPOSITIONS.find(d => d.key === task.arabiDisposition);
+    return def ? L(def.en,def.ar) : '';
+}
+
+function setArabiDisposition(id, key) {
+    if (!canUseArabi() || (key && !ARABI_DISPOSITIONS.some(d => d.key === key))) return;
+    const task = state.tasks.find(t => t.id === id);
+    if (!task || task.status === 'Done' || !inSection(task)) return;
+    Object.assign(task,{
+        arabiDisposition:key || null, status:'Open', assignedTo:'', assistantTo:'',
+        assignedBy:null, assistantBy:null, assignedAt:null, delay:null,
+        acceptedAt:null, acceptedBy:null, acceptedLocation:null,
+        unassignedSince:key ? null : new Date().toISOString()
+    });
+    const order = task.orderId && state.orders.find(o => o.id === task.orderId);
+    if (order) order.status = getOrderStatusForTask(task,'Open');
+    saveState();
+    showToast(key ? dispositionLabel(task) : L('Returned to Unassigned','أُعيدت إلى المهام غير المسندة'),'success');
+    if (!key && activeTaskCounter) activeTaskCounter = 'unassigned';
+    renderAdminDashboard();
+}
+
 const TASK_COUNTERS = [
-    { key: 'unassigned', en: 'Not Assigned', ar: 'غير معيّن', color: 'text-yellow-500', icon: 'fa-user-clock', match: t => isTaskUnassigned(t) },
+    ...ARABI_DISPOSITIONS,
+    { key: 'unassigned', en: 'Unassigned', ar: 'غير معيّن', color: 'text-yellow-500', icon: 'fa-user-clock', match: t => isTaskUnassigned(t) },
     { key: 'awaiting', en: 'Assigned but Not Accepted', ar: 'معيّنة – لم تُقبل بعد', color: 'text-orange-500', icon: 'fa-hourglass-half', match: t => !isTaskUnassigned(t) && t.status === 'Open' && !t.delay },
     { key: 'late', en: 'Late', ar: 'متأخر', color: 'text-red-500', icon: 'fa-triangle-exclamation', match: t => isTaskLate(t) },
     // One counter for both: a fix on hold (delayed) and a fix whose delay date has come (returned).
@@ -819,11 +852,12 @@ function matchesTaskAppliance(task) {
 
 function getTasksForCounter(key) {
     const def = TASK_COUNTERS.find(d => d.key === key);
-    return def ? state.tasks.filter(t => matchesTaskAppliance(t) && t.status !== 'Done' && def.match(t)) : [];
+    return def ? state.tasks.filter(t => matchesTaskAppliance(t) && t.status !== 'Done' &&
+        (t.arabiDisposition ? t.arabiDisposition === key : def.match?.(t))) : [];
 }
 
 function getTaskCounts() {
-    const counts = { open: state.tasks.filter(t => matchesTaskAppliance(t) && t.status !== 'Done').length };
+    const counts = { open: state.tasks.filter(t => matchesTaskAppliance(t) && regularOpen(t)).length };
     TASK_COUNTERS.forEach(d => { counts[d.key] = getTasksForCounter(d.key).length; });
     return counts;
 }
@@ -841,9 +875,10 @@ function setTaskFilter(key) {
 // What needs a decision right now comes first; the job pipeline (where each job is) sits underneath.
 const TASK_COUNTER_TIERS = [
     { key: 'attention', en: 'Needs attention', ar: 'يحتاج انتباه', icon: 'fa-bell', keys: ['unassigned', 'awaiting', 'late', 'delayed'], cols: 'grid-cols-2 lg:grid-cols-4' },
-    { key: 'pipeline', en: 'Job pipeline', ar: 'مسار الأعمال', icon: 'fa-diagram-project', keys: ['replace', 'workshop', 'withdraw', 'getBack', 'units'], cols: 'grid-cols-2 sm:grid-cols-3 lg:grid-cols-6', extra: 'area' }
+    { key: 'pipeline', en: 'Job pipeline', ar: 'مسار الأعمال', icon: 'fa-diagram-project', keys: ['replace', 'workshop', 'withdraw', 'getBack', 'units'], cols: 'grid-cols-2 sm:grid-cols-3 lg:grid-cols-6', extra: 'area' },
+    { key:'arabi', en:'Arabi requests', ar:'طلبات العربي', icon:'fa-clipboard-list', keys:ARABI_DISPOSITIONS.map(d => d.key), cols:'grid-cols-2' }
 ];
-const TASK_COUNTER_TONES = { unassigned: 'amber', awaiting: 'orange', late: 'red', delayed: 'fuchsia', replace: 'rose', workshop: 'violet', withdraw: 'amber', getBack: 'emerald', units: 'cyan' };
+const TASK_COUNTER_TONES = { arabiWithdrawn:'orange', arabiRequested:'violet', unassigned: 'amber', awaiting: 'orange', late: 'red', delayed: 'fuchsia', replace: 'rose', workshop: 'violet', withdraw: 'amber', getBack: 'emerald', units: 'cyan' };
 
 // ---- Orders by area code: mirrors the "Search by: Area code" filter (no separate selector) ----
 const normAreaCode = v => toAsciiDigits(String(v === undefined || v === null ? '' : v)).trim().toLowerCase().replace(/\s+/g, '');
@@ -852,7 +887,7 @@ function getAreaCodeJobs() {
     // one entry per order/job: root tasks (Arabi + sheet imports + repairs) and orders that have no task
     const roots = state.tasks.filter(t => !t.parentTaskId && matchesTaskAppliance(t));
     const taskOrderIds = new Set(roots.map(t => t.orderId).filter(Boolean));
-    const rows = roots.map(t => {
+    const rows = roots.filter(t => !t.arabiDisposition).map(t => {
         const o = t.orderId ? state.orders.find(x => x.id === t.orderId) : null;
         return { code: t.areaCode || (o && o.areaCode) || '', done: t.status === 'Done' };
     });
@@ -883,7 +918,7 @@ function renderAreaCodeCard(big) {
 
 // ---- Technician workload: active tasks per technician/assistant, so the load can be balanced ----
 function getTechnicianWorkload() {
-    const active = state.tasks.filter(t => matchesTaskAppliance(t) && t.status !== 'Done');
+    const active = state.tasks.filter(t => matchesTaskAppliance(t) && regularOpen(t));
     const rows = state.users.filter(u => u.role === 'technician').map(u => {
         const mine = active.filter(t => isTaskAssignedTo(t, u.username));
         return {
@@ -947,7 +982,7 @@ function renderWorkloadTaskList(rows) {
     if (!row) return '';
     const canManage = !!state.currentUser && (isTopAdmin(state.currentUser.role) || state.currentUser.role === 'hr');
     const technicianUsers = state.users.filter(u => u.role === 'technician');
-    const tasks = state.tasks.filter(t => matchesTaskAppliance(t) && t.status !== 'Done' && isTaskAssignedTo(t, row.user.username))
+    const tasks = state.tasks.filter(t => matchesTaskAppliance(t) && regularOpen(t) && isTaskAssignedTo(t, row.user.username))
         .sort((a, b) => String(a.createdAt || a.createdDate || '').localeCompare(String(b.createdAt || b.createdDate || '')));
     const name = escapeHtml(row.user.name || row.user.username);
     return `
@@ -1023,7 +1058,7 @@ function getTaskWaitingSince(task) {
 
 // A task counts as "not assigned" when nobody is on it, or the technician on it no longer exists.
 function isTaskUnassigned(task) {
-    return !(isValidAssignee(task.assignedTo,false) || isValidAssignee(task.assistantTo,true));
+    return !task.arabiDisposition && !(isValidAssignee(task.assignedTo,false) || isValidAssignee(task.assistantTo,true));
 }
 
 // A task can have a technician (assignedTo) and an assistant (assistantTo) working on it side by side.
@@ -1077,7 +1112,7 @@ function isTaskLate(task) {
     // Once a technician has accepted it (In Progress) or it's Done, it's never "late" —
     // only a task still sitting Open (unassigned, or assigned but not accepted yet)
     // past the 4-hour window turns late/red.
-    if (task.status !== 'Open' || task.delay) return false;
+    if (task.arabiDisposition || task.status !== 'Open' || task.delay) return false;
     const since = getTaskWaitingSince(task);
     return !!since && (Date.now() - since.getTime()) > LATE_AFTER_MS;
 }
@@ -1115,7 +1150,7 @@ function getCollectedAmount(order) {
 }
 
 function getOrderRevenue(order) {
-    if (order.type === 'Insurance') return order.status === 'Approved' ? Math.max(0, Number(order.amount) || 0) : 0;
+    if (order.type === 'Warranty') return order.status === 'Approved' ? Math.max(0, Number(order.amount) || 0) : 0;
     // Repairs are represented by their approved task payments. A separate order payment
     // only counts when that order itself has an explicit approval.
     const approvedOrderPayment = order.paymentStatus === 'approved' ? Math.max(0, Number(order.amount) || 0) : 0;
@@ -1134,40 +1169,40 @@ function getSheetCollectedAmount() {
         .reduce((sum, t) => sum + getApprovedRepairAmount(t), 0);
 }
 
-// Staff manually confirming an insurance month as paid is also an acceptance event.
-// Exclude calendar entries created from customer-submitted insurance orders: the
+// Staff manually confirming an warranty month as paid is also an acceptance event.
+// Exclude calendar entries created from customer-submitted warranty orders: the
 // related Approved order is already counted above, so it must never count twice.
-function getManualInsurancePayments() {
+function getManualWarrantyPayments() {
     const folders = Array.isArray(state.customerFolders) ? state.customerFolders : [];
     const users = new Map(state.users.map(u => [String(u.username || '').toLowerCase(), u]));
     const entries = [];
     folders.forEach(folder => {
-        Object.entries((folder.insurance && folder.insurance.payments) || {}).forEach(([month, p]) => {
+        Object.entries((folder.warranty && folder.warranty.payments) || {}).forEach(([month, p]) => {
             if (!p || p.paid !== true || p.via === 'customer') return;
             const staff = users.get(String(p.by || '').toLowerCase());
             // Entries without an identifiable staff acceptance are not silently
             // classified as approved money.
             if (!staff || !isStaffRole(staff.role)) return;
-            entries.push({ month, by: p.by, role: staff.role, folderId: folder.id, customer: folder.name || folder.phone || '', paidAt: p.paidAt || p.updatedAt || '', amount: Math.max(0, Number(p.amount) || Number(folder.insurance.amount) || 0) });
+            entries.push({ month, by: p.by, role: staff.role, folderId: folder.id, customer: folder.name || folder.phone || '', paidAt: p.paidAt || p.updatedAt || '', amount: Math.max(0, Number(p.amount) || Number(folder.warranty.amount) || 0) });
         });
     });
     return entries;
 }
 
 // Auditable, already-approved receipts handled by Customer Services. The source of
-// truth remains the orders/tasks/insurance calendar; no duplicate cash ledger is created.
-// A customer insurance order generates a calendar marker via='customer', which is NOT
-// counted again as a manual insurance receipt.
+// truth remains the orders/tasks/warranty calendar; no duplicate cash ledger is created.
+// A customer warranty order generates a calendar marker via='customer', which is NOT
+// counted again as a manual warranty receipt.
 function getCSAcceptedReceipts() {
     const cs = new Set(state.users.filter(u => u.role === 'hr').map(u => String(u.username || '').toLowerCase()));
     const who = username => cs.has(String(username || '').toLowerCase());
     const amount = item => Math.max(0, Number(item && item.amount) || 0);
     const receipts = [];
     state.orders.forEach(o => {
-        if (o.type === 'Insurance' && o.status === 'Approved' && who(o.approvedBy)) {
-            receipts.push({ id: 'insurance:' + o.id, by: o.approvedBy, kind: 'insurance', customer: o.username || o.customerName || '',
-                amount: amount(o), at: o.approvedAt || o.date || '', note: o.insuranceMonth || o.itemTitle || '' });
-        } else if (o.type !== 'Insurance' && o.type !== 'Tech Fix Service' && o.paymentStatus === 'approved' && who(o.paymentDecidedBy)) {
+        if (o.type === 'Warranty' && o.status === 'Approved' && who(o.approvedBy)) {
+            receipts.push({ id: 'warranty:' + o.id, by: o.approvedBy, kind: 'warranty', customer: o.username || o.customerName || '',
+                amount: amount(o), at: o.approvedAt || o.date || '', note: o.warrantyMonth || o.itemTitle || '' });
+        } else if (o.type !== 'Warranty' && o.type !== 'Tech Fix Service' && o.paymentStatus === 'approved' && who(o.paymentDecidedBy)) {
             receipts.push({ id: 'buy:' + o.id, by: o.paymentDecidedBy, kind: 'buy', customer: o.customerName || o.username || '',
                 amount: amount(o), at: o.paymentDecidedAt || o.date || '', note: o.itemTitle || '' });
         }
@@ -1178,8 +1213,8 @@ function getCSAcceptedReceipts() {
                 amount: Math.max(0, Number(t.amountReceived) || 0), at: t.paymentDecidedAt || t.completedDate || '', note: t.title || '' });
         }
     });
-    getManualInsurancePayments().filter(p => p.role === 'hr').forEach(p => {
-        receipts.push({ id: 'manual-insurance:' + p.folderId + ':' + p.month, by: p.by, kind: 'manual-insurance',
+    getManualWarrantyPayments().filter(p => p.role === 'hr').forEach(p => {
+        receipts.push({ id: 'manual-warranty:' + p.folderId + ':' + p.month, by: p.by, kind: 'manual-warranty',
             customer: p.customer || '', amount: p.amount, at: p.paidAt || '', note: p.month });
     });
     return receipts.sort((a, b) => String(b.at).localeCompare(String(a.at)));
@@ -1191,7 +1226,7 @@ function getCSAcceptedMoney() {
 function getAllRevenue() {
     return state.orders.reduce((sum, o) => sum + getOrderRevenue(o), 0)
         + getArabiCollectedAmount() + getSheetCollectedAmount()
-        + getManualInsurancePayments().reduce((sum, p) => sum + p.amount, 0);
+        + getManualWarrantyPayments().reduce((sum, p) => sum + p.amount, 0);
 }
 
 // "Received from customer" line for a finished repair (unit orders don't collect money on site).
@@ -1254,9 +1289,9 @@ function isStaffRole(role) {
     return role === 'head-admin' || role === 'executive' || role === 'admin' || role === 'hr' || role === 'technician';
 }
 
-// Payments can also be accepted by Customer Services ('hr'), with staff attribution.
+// Only the administrators with access to Accounts can approve payments.
 function canAcceptPayments() {
-    return !!state.currentUser && (isTopAdmin(state.currentUser.role) || state.currentUser.role === 'hr');
+    return isTopAdmin(state.currentUser?.role);
 }
 
 // Top-level management: the Admin (head-admin) and the Executive Director work side by side and
@@ -1425,7 +1460,7 @@ async function sendAutomatedAdminNotification(order) {
         "Timestamp": new Date().toLocaleString()
     };
 
-    console.log('[CoolingArt] Sending automated admin notification:', ADMIN_EMAIL, payload);
+    console.log('[PROMEX] Sending automated admin notification:', ADMIN_EMAIL, payload);
 
     let sentViaEmailJs = false;
 
@@ -1451,10 +1486,10 @@ async function sendAutomatedAdminNotification(order) {
                 date: order.date || ''
             });
             sentViaEmailJs = true;
-            console.log('[CoolingArt] Automated email dispatched via EmailJS.');
+            console.log('[PROMEX] Automated email dispatched via EmailJS.');
         }
     } catch (e) {
-        console.warn('[CoolingArt] EmailJS dispatch skipped or error:', e);
+        console.warn('[PROMEX] EmailJS dispatch skipped or error:', e);
     }
 
     // 2. FormSubmit AJAX API (active on web servers / http / https)
@@ -1469,16 +1504,16 @@ async function sendAutomatedAdminNotification(order) {
                 body: JSON.stringify(payload)
             });
             const data = await response.json().catch(() => null);
-            console.log('[CoolingArt] FormSubmit AJAX response:', data);
+            console.log('[PROMEX] FormSubmit AJAX response:', data);
         } catch (err) {
-            console.warn('[CoolingArt] FormSubmit AJAX request bypassed or failed (expected on file:// url):', err);
+            console.warn('[PROMEX] FormSubmit AJAX request bypassed or failed (expected on file:// url):', err);
         }
 
         // 3. FormSubmit Silent Hidden Form Post (works across file:// and all origins)
         try {
             dispatchHiddenFormSubmit(ADMIN_EMAIL, payload);
         } catch (e) {
-            console.warn('[CoolingArt] Hidden form dispatch fallback error:', e);
+            console.warn('[PROMEX] Hidden form dispatch fallback error:', e);
         }
     }
 }
@@ -1486,11 +1521,11 @@ async function sendAutomatedAdminNotification(order) {
 // Fallback hidden form dispatcher: posts payload to FormSubmit through hidden iframe
 // to bypass browser CORS / file:// fetch origin barriers
 function dispatchHiddenFormSubmit(toEmail, payload) {
-    let iframe = document.getElementById('coolingart_email_frame');
+    let iframe = document.getElementById('promex_email_frame');
     if (!iframe) {
         iframe = document.createElement('iframe');
-        iframe.name = 'coolingart_email_frame';
-        iframe.id = 'coolingart_email_frame';
+        iframe.name = 'promex_email_frame';
+        iframe.id = 'promex_email_frame';
         iframe.style.display = 'none';
         document.body.appendChild(iframe);
     }
@@ -1498,7 +1533,7 @@ function dispatchHiddenFormSubmit(toEmail, payload) {
     const form = document.createElement('form');
     form.method = 'POST';
     form.action = `https://formsubmit.co/${toEmail}`;
-    form.target = 'coolingart_email_frame';
+    form.target = 'promex_email_frame';
     form.style.display = 'none';
 
     for (const [key, value] of Object.entries(payload)) {
@@ -1514,7 +1549,7 @@ function dispatchHiddenFormSubmit(toEmail, payload) {
     setTimeout(() => {
         if (form.parentNode) form.parentNode.removeChild(form);
     }, 2500);
-    console.log('[CoolingArt] Hidden form dispatch successfully posted to FormSubmit.');
+    console.log('[PROMEX] Hidden form dispatch successfully posted to FormSubmit.');
 }
 
 async function testAdminEmailDelivery() {
@@ -1611,7 +1646,7 @@ function systemOrderExcelRow(o) {
     const task = getLinkedTaskForOrder(o.id);
     const user = state.users.find(u => u.username && u.username.toLowerCase() === String(o.username || '').toLowerCase());
     const isArabi = o.source === 'arabi';
-    const techName = task && task.assignedTo
+    const techName = isArabi ? o.assignedTech : task && task.assignedTo
         ? ((state.users.find(u => u.username === task.assignedTo) || {}).name || task.assignedTo)
         : ((task && task.importedTechnicianAssigned) || o.assignedTech || '');
     const [buildingNo, addressOnly] = splitBuildingAddress(o.buildingNumber, isArabi ? (o.arabiAddress || o.customerAddress || '') : (o.customerAddress || ''));
@@ -1658,13 +1693,13 @@ function makeSystemRowsWorkbook(rows, filename, lang) {
 function makeArabiOrder(task) {
     const current = getArabiCurrentTask(task);
     return {
-        id: task.id, arabiOrderId: task.arabiOrderId || '', source: 'arabi',
-        username: 'arabi:' + normalizeIntakeText(task.customerName || '') + '|' + normalizeIntakeText(task.address || ''),
+        id: task.id, arabiOrderId: task.arabiOrderId || task.importedOrderId || '', source: task.source,
+        username: task.source + ':' + normalizeIntakeText(task.customerName || '') + '|' + normalizeIntakeText(task.address || ''),
         customerName: task.customerName || '', customerContactPhone: task.phone || '',
         itemTitle: task.fix || task.title || '', customerComplain: task.fix || '',
         type: 'Tech Fix Service', amount: 0, gateway: '',
-        status: current.status === 'Done' ? 'Delivered' : current.status === 'In Progress' ? 'In Progress' : 'Pending',
-        date: task.arabiDate || task.createdDate || '', createdAt: task.createdAt || '',
+        status: current.arabiDisposition ? dispositionLabel(current) : current.status === 'Done' ? 'Delivered' : current.status === 'In Progress' ? 'In Progress' : 'Pending',
+        date: task.arabiDate || task.sheetDate || task.createdDate || '', createdAt: task.createdAt || '',
         buildingNumber: task.buildingNumber || '',
         areaCode: task.areaCode || '',
         arabiAddress: task.arabiAddress !== undefined ? task.arabiAddress : task.address || '',
@@ -1674,13 +1709,17 @@ function makeArabiOrder(task) {
         arabiServiceType: task.arabiServiceType || '', hasIssue: task.hasIssue || '',
         sapNumber: task.sapNumber || '', reportingEntity: task.reportingEntity || '',
         notes: task.notes || '',
-        assignedTech: current.assignedTo || task.importedTechnicianAssigned || ''
+        assignedTech: current.arabiDisposition ? '' : current.assignedTo || originalTechnician(task,current)
     };
+}
+// A return to Unassigned explicitly clears any original spreadsheet assignment.
+function originalTechnician(root,current) {
+    return current && Object.hasOwn(current,'arabiDisposition') ? '' : root?.importedTechnicianAssigned || '';
 }
 function getArabiCurrentTask(root) {
     // A job can be handed off to another technician; show the current/latest assignment.
     const chain = state.tasks.filter(t => t.id === root.id ||
-        (t.source === 'arabi' && t.parentTaskId && getArabiRootTaskId(t) === root.id));
+        (t.source === root.source && t.parentTaskId && getArabiRootTaskId(t) === root.id));
     return chain.find(t => t.status !== 'Done') || chain.sort((a,b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')))[0] || root;
 }
 function getArabiRootTaskId(task) {
@@ -1695,7 +1734,7 @@ function getArabiRootTaskId(task) {
 function getAllGlobalOrders() {
     const staffNames = new Set(state.users.filter(u => isStaffRole(u.role)).map(u => String(u.username || '').toLowerCase()));
     const regular = state.orders.filter(o => !staffNames.has(String(o.username || '').toLowerCase()));
-    return regular.concat(state.tasks.filter(t => t.source === 'arabi' && !t.parentTaskId).map(makeArabiOrder));
+    return regular.concat(state.tasks.filter(t => !t.parentTaskId && (t.source === 'arabi' || (t.source === 'sheet' && getArabiCurrentTask(t).status === 'Done'))).map(makeArabiOrder));
 }
 function downloadOrdersExcel() {
     if (!canExportExcel()) return;
@@ -1759,7 +1798,7 @@ function downloadFinishedTasksExcel() {
 function downloadArabiExcel() {
     if (!canUseArabi()) return;
     state.allTasks = JSON.parse(appStorage.getItem('ca_tasks')) || state.allTasks;
-    makeSystemOrdersWorkbook(getArabiTasks().map(makeArabiOrder), `arabi-requests-${getLocalDateString()}.xlsx`);
+    makeSystemOrdersWorkbook(getArabiTasks().filter(canManageSheet).map(makeArabiOrder), `arabi-requests-${getLocalDateString()}.xlsx`);
 }
 function downloadSystemExcelTemplate() {
     if (!canUseArabi()) return;
@@ -1779,14 +1818,13 @@ const TRANSLATIONS = {
         nav_dashboard_text: "Dashboard",
         nav_products: "Products",
         nav_tech_fix: "Repairs",
-        nav_insurance: "Insurance",
+        nav_warranty: "Warranty",
         nav_payments: "Payments",
         nav_about: "Policies",
         nav_reviews: "Ratings",
         reviews_title: "Ratings & Videos",
         reviews_desc: "What our customers say about us, and a look at how we work.",
         nav_who_are_we: "Who Are We",
-        nav_contact: "Contact Us",
         lang_toggle_label: "عربي",
         role_head_admin: "Head Admin",
         role_executive: "Executive Director",
@@ -1796,23 +1834,23 @@ const TRANSLATIONS = {
         role_customer: "Customer",
         head_badge: "Head",
         hero_tagline: "Egypt's #1 Climate Control Specialists",
-        hero_title_1: "Cooling Art ",
+        hero_title_1: "PROMEX ",
         hero_title_2: "Appliance Sales & Repair",
         home_svc_products_t: "Premium AC Units",
         home_svc_products_d: "High-efficiency inverter split, central and portable units from trusted brands.",
         home_svc_repairs_t: "Fast Technical Fix",
         home_svc_repairs_d: "Certified engineers for repairs, Freon refills, deep cleaning and re-installation.",
-        home_svc_insurance_t: "Protection Insurance",
-        home_svc_insurance_d: "Extend your unit's coverage for just EGP 100 a month, for up to two years.",
+        home_svc_warranty_t: "Warranty",
+        home_svc_warranty_d: "Extend your unit's coverage for just EGP 100 a month, for up to two years.",
         home_link_explore: "Explore",
         home_trust_1: "Al-Araby authorized service center",
         home_trust_2: "24-hour emergency repairs",
         home_trust_3: "Pay via InstaPay or Vodafone Cash",
-        home_trust_4: "Free seasonal maintenance with insurance",
-        hero_desc: "Purchase high-efficiency AC units, request instant technical repairs, and protect your units with our monthly Insurance Protection Plan via InstaPay or Vodafone Cash.",
+        home_trust_4: "Free seasonal maintenance with warranty",
+        hero_desc: "Purchase high-efficiency AC units, request instant technical repairs, and protect your units with our monthly Warranty Plan via InstaPay or Vodafone Cash.",
         btn_explore_ac: "Products",
         btn_book_fix: "Book Technical Fix",
-        btn_insurance_plan: "Insurance Plan",
+        btn_warranty_plan: "Warranty Plan",
         products_title: "Air Conditioning Products",
         products_subtitle: "High performance residential and commercial cooling units",
         search_products_placeholder: "Search AC models...",
@@ -1820,11 +1858,11 @@ const TRANSLATIONS = {
         price_label: "Price",
         egp_symbol: "EGP",
         tech_fix_title: "Technical Fix & Repair Support",
-        tech_fix_subtitle: "Professional maintenance, Freon refills, and emergency repairs by certified Cooling Art engineers",
+        tech_fix_subtitle: "Professional maintenance, Freon refills, and emergency repairs by certified PROMEX engineers",
         btn_book_repair: "Book Repair",
-        insurance_title: "Cooling Art Protection Insurance",
-        insurance_subtitle: "Protect your AC units against unexpected breakdowns, electrical failures, and Freon gas leaks. Pay your monthly insurance premium instantly using InstaPay or Vodafone Cash.",
-        pay_insurance_title: "Pay Monthly Insurance",
+        warranty_title: "PROMEX Warranty",
+        warranty_subtitle: "Protect your AC units against unexpected breakdowns, electrical failures, and Freon gas leaks. Pay your monthly warranty fee instantly using InstaPay or Vodafone Cash.",
+        pay_warranty_title: "Pay Monthly Warranty",
         select_gateway: "Select Payment Gateway",
         instapay_desc: "Instant Bank Transfer",
         vodafone_desc: "E-Wallet Transfer",
@@ -1848,7 +1886,7 @@ const TRANSLATIONS = {
         address_placeholder: "e.g., 12 El Nozha St, Cairo",
         address_hint: "If you'd rather not share your GPS location, type your full address here instead — either one is enough.",
         return_to_technician: "Return to technician",
-        btn_submit_insurance: "Submit Insurance Payment",
+        btn_submit_warranty: "Submit Warranty Payment",
         complete_order_title: "Complete Order",
         complete_repair_title: "Book Repair Inspection",
         repair_checkout_subtitle: "Select your location and the AC unit you would like checked by our technician.",
@@ -1860,20 +1898,20 @@ const TRANSLATIONS = {
         selected_item: "Selected Item",
         btn_confirm_order: "Confirm Order",
         master_controls: "Master Controls",
-        admin_dashboard_title: "Cooling Art Admin Dashboard",
+        admin_dashboard_title: "PROMEX Admin Dashboard",
         admin_dashboard_desc: "Manage customer orders and technical repair requests",
         btn_create_staff: "Add Employee",
         btn_add_job: "Add Job",
         btn_add_customer: "Add Customer",
         total_revenue: "Total Revenue",
         registered_users: "Customers",
-        active_insurance: "Active Insurance",
+        active_warranty: "Active Warranty",
         active_repairs: "Active Repairs",
         registered_customers_title: "Registered Customers",
         search_users_placeholder: "Search by name, username, phone...",
         global_orders_title: "Finished Tasks",
         filter_by_customer: "Filter by Customer:",
-        global_orders_subtitle: "Manage Cooling Art and Arabi purchases and repair requests",
+        global_orders_subtitle: "Manage PROMEX and Arabi purchases and repair requests",
         filter_by_user: "Filter by User:",
         all_users: "All Users",
         task_board_title: "Task Board",
@@ -1924,11 +1962,11 @@ const TRANSLATIONS = {
         btn_accept_task: "Accept Task",
         btn_mark_done: "Mark as Done",
         status_done: "Done",
-        about_title: "About Cooling Art & Official Policies",
-        who_we_are_text: "Cooling Art is an Egyptian company founded in Cairo, dedicated to delivering engineering excellence in HVAC climate solutions. We sell high-efficiency inverter air conditioners, provide 24-hour emergency technical repairs, and offer affordable monthly unit insurance protection.",
-        about_desc: "Founded in Cairo, Egypt, Cooling Art is dedicated to delivering engineering excellence in HVAC climate solutions. From high-efficiency inverter air conditioners to 24-hour emergency technical repairs and affordable monthly unit insurance protection.",
-        terms_title: "2-Year Extended AC Insurance — Full Terms & Conditions",
-        terms_subtitle: "As certified by Cooling Art, an authorized service center and distributor for Al-Araby air conditioning units",
+        about_title: "About PROMEX & Official Policies",
+        who_we_are_text: "PROMEX is an Egyptian company founded in Cairo, dedicated to delivering engineering excellence in HVAC climate solutions. We sell high-efficiency inverter air conditioners, provide 24-hour emergency technical repairs, and offer affordable monthly unit warranty protection.",
+        about_desc: "Founded in Cairo, Egypt, PROMEX is dedicated to delivering engineering excellence in HVAC climate solutions. From high-efficiency inverter air conditioners to 24-hour emergency technical repairs and affordable monthly unit warranty protection.",
+        terms_title: "2-Year Extended AC Warranty — Full Terms & Conditions",
+        terms_subtitle: "As certified by PROMEX, an authorized service center and distributor for Al-Araby air conditioning units",
         terms_intro: "Once a unit's original Al-Araby manufacturer warranty (1–2 years) expires, we offer a continued protection plan for ",
         terms_fee: "EGP 100 per month, for up to two additional years",
         term_1: "The plan covers every part of the AC unit except the remote control and the external pipe/tubing connections.",
@@ -1936,23 +1974,20 @@ const TRANSLATIONS = {
         term_3: "Includes one free maintenance visit at the start of every season. For any fault outside of that, simply call in a service report.",
         term_4: "Repairs, spare parts, Freon gas recharges, technician transport, and unit pickup are all provided free of charge for the full two-year period.",
         please_note: "Please Note",
-        void_warning: "The insurance plan is considered void in the following cases:",
+        void_warning: "The warranty plan is considered void in the following cases:",
         void_1: "Non-payment of the agreed EGP 100 monthly fee for two consecutive months.",
         void_2: "Any scratching, erasing, or altering of the warranty start date on the card.",
-        void_3: "Relocating the unit from the address where it was originally inspected without the company's knowledge — moves are only permitted through Cooling Art, at a fee agreed in advance between the company and the customer.",
-        not_covered_title: "Work not covered by the insurance:",
+        void_3: "Relocating the unit from the address where it was originally inspected without the company's knowledge — moves are only permitted through PROMEX, at a fee agreed in advance between the company and the customer.",
+        not_covered_title: "Work not covered by the warranty:",
         not_covered_1: "Any fault caused by tampering with the unit — whether by another technician or by the customer themselves.",
         not_covered_2: "Any fault caused by rodents (rats/mice).",
         not_covered_3: "Any fault resulting from breakage or fire.",
         not_covered_4: "The remote control and the external pipe connections/cabling between the indoor and outdoor units.",
-        auth_center_note: "Cooling Art is an Al-Araby authorized service center with a registered account number on file. For maintenance reports, use the ",
-        or_call_report: "page or call in your report by phone.",
+        auth_center_note: "PROMEX is an Al-Araby authorized service center with a registered account number on file. For maintenance reports, open the ",
         who_we_are_title: "Who We Are",
         who_we_are_subtitle: "Every registered account in our organization — by name and job",
         technicians_header: "Technical Team",
         hr_header: "Customer Service Team",
-        contact_title: "Contact Cooling Art",
-        contact_subtitle: "Get in touch with our emergency team or order hotline",
         email_us: "Email Us",
         call_hotline: "Call Hotline",
         whatsapp_live: "WhatsApp Live",
@@ -1965,20 +2000,20 @@ const TRANSLATIONS = {
         label_contact_number: "Contact Number",
         label_username: "Username",
         label_password: "Password",
-        btn_login: "Login to Cooling Art",
+        btn_login: "Login to PROMEX",
         btn_register: "Register New Account",
         btn_cancel: "Cancel",
         btn_reset: "Reset",
         btn_delete: "Delete",
         btn_logout: "Logout",
-        logout_confirm_msg: "Are you sure you want to log out of your Cooling Art account?",
+        logout_confirm_msg: "Are you sure you want to log out of your PROMEX account?",
         btn_login_signup: "Login / Sign Up",
         leave_feedback: "Leave Feedback",
         feedback_satisfied: "Satisfied",
         feedback_issue: "Issue Reported",
         needs_technician: "Needs Technician",
-        company_name: "Cooling Art",
-        footer_rights: "© 2026 Cooling Art. All rights reserved.",
+        company_name: "PROMEX",
+        footer_rights: "© 2026 PROMEX. All rights reserved.",
         forgot_password: "Forgot Password?",
         fp_title: "Reset Password",
         fp_desc: "Sign in with your registered phone number to reset your password.",
@@ -2004,9 +2039,9 @@ const TRANSLATIONS = {
         negative_ratings: "Negative Ratings",
         total_tasks: "Total Tasks",
         removed_badge: "Removed",
-        repair_insurance_cta_t: "Protect Your Repaired Unit",
-        repair_insurance_cta_d: "Cover breakdowns, electrical failures and Freon leaks for only 100 EGP / month.",
-        btn_view_insurance: "View Insurance Plan"
+        repair_warranty_cta_t: "Protect Your Repaired Unit",
+        repair_warranty_cta_d: "Cover breakdowns, electrical failures and Freon leaks for only 100 EGP / month.",
+        btn_view_warranty: "View Warranty Plan"
     },
     ar: {
         nav_home: "الرئيسية",
@@ -2014,14 +2049,13 @@ const TRANSLATIONS = {
         nav_dashboard_text: "لوحة التحكم",
         nav_products: "المنتجات",
         nav_tech_fix: "الصيانة",
-        nav_insurance: "التأمين",
+        nav_warranty: "الضمان",
         nav_payments: "المدفوعات",
         nav_about: "السياسات",
         nav_reviews: "التقييمات",
         reviews_title: "التقييمات والفيديوهات",
         reviews_desc: "ماذا يقول عملاؤنا عنا، ونظرة على طريقة عملنا.",
         nav_who_are_we: "فريق العمل",
-        nav_contact: "تواصل معنا",
         lang_toggle_label: "English",
         role_head_admin: "المدير العام",
         role_executive: "المدير التنفيذي",
@@ -2031,23 +2065,23 @@ const TRANSLATIONS = {
         role_customer: "عميل",
         head_badge: "الرئيسي",
         hero_tagline: "متخصصو التحكم في المناخ رقم 1 في مصر",
-        hero_title_1: "كولينج آرت ",
+        hero_title_1: "PROMEX ",
         hero_title_2: "لبيع وصيانة الأجهزة المنزلية",
         home_svc_products_t: "وحدات تكييف مميزة",
         home_svc_products_d: "وحدات سبليت وسنترال ومحمولة عالية الكفاءة من أفضل الماركات.",
         home_svc_repairs_t: "صيانة فنية سريعة",
         home_svc_repairs_d: "مهندسون معتمدون للإصلاح وشحن الفريون والتنظيف العميق وإعادة التركيب.",
-        home_svc_insurance_t: "تأمين الحماية",
-        home_svc_insurance_d: "مدّ تغطية جهازك مقابل 100 جنيه شهرياً لمدة تصل إلى سنتين.",
+        home_svc_warranty_t: "الضمان",
+        home_svc_warranty_d: "مدّ تغطية جهازك مقابل 100 جنيه شهرياً لمدة تصل إلى سنتين.",
         home_link_explore: "استكشف",
         home_trust_1: "مركز صيانة معتمد من العربي",
         home_trust_2: "إصلاح طوارئ على مدار 24 ساعة",
         home_trust_3: "ادفع عبر إنستا باي أو فودافون كاش",
-        home_trust_4: "صيانة موسمية مجانية مع التأمين",
-        hero_desc: "اشترِ أجهزة التكييف عالية الكفاءة، واطلب صيانة فنية فورية، واحمِ أجهزتك من خلال خطة التأمين الشهري عبر انستا باي أو فودافون كاش.",
+        home_trust_4: "صيانة موسمية مجانية مع الضمان",
+        hero_desc: "اشترِ أجهزة التكييف عالية الكفاءة، واطلب صيانة فنية فورية، واحمِ أجهزتك من خلال خطة الضمان الشهري عبر انستا باي أو فودافون كاش.",
         btn_explore_ac: "المنتجات",
         btn_book_fix: "حجز صيانة فنية",
-        btn_insurance_plan: "خطة التأمين",
+        btn_warranty_plan: "خطة الضمان",
         products_title: "أجهزة تكييف الهواء",
         products_subtitle: "وحدات تبريد عالية الأداء للمنازل والشركات",
         search_products_placeholder: "ابحث عن موديلات التكييف...",
@@ -2055,11 +2089,11 @@ const TRANSLATIONS = {
         price_label: "السعر",
         egp_symbol: "ج.م",
         tech_fix_title: "خدمات الدعم الفني والصيانة",
-        tech_fix_subtitle: "صيانة احترافية، إعادة شحن الفريون، وإصلاحات طارئة بواسطة مهندسي كولينج آرت المعتمدين",
+        tech_fix_subtitle: "صيانة احترافية، إعادة شحن الفريون، وإصلاحات طارئة بواسطة مهندسي PROMEX المعتمدين",
         btn_book_repair: "حجز صيانة",
-        insurance_title: "تأمين حماية كولينج آرت",
-        insurance_subtitle: "احمِ أجهزة التكييف الخاصة بك ضد الأعطال المفاجئة والمشاكل الكهربائية وتسريبات الفريون. ادفع اشتراك التأمين الشهري فوراً عبر انستا باي أو فودافون كاش.",
-        pay_insurance_title: "سداد الاشتراك الشهري للتأمين",
+        warranty_title: "ضمان PROMEX",
+        warranty_subtitle: "احمِ أجهزة التكييف الخاصة بك ضد الأعطال المفاجئة والمشاكل الكهربائية وتسريبات الفريون. ادفع اشتراك الضمان الشهري فوراً عبر انستا باي أو فودافون كاش.",
+        pay_warranty_title: "سداد الاشتراك الشهري للضمان",
         select_gateway: "اختر وسيلة الدفع",
         instapay_desc: "تحويل بنكي فوري",
         vodafone_desc: "تحويل محفظة إلكترونية",
@@ -2083,7 +2117,7 @@ const TRANSLATIONS = {
         address_placeholder: "مثال: 12 شارع النزهة، القاهرة",
         address_hint: "إذا كنت تفضّل عدم مشاركة موقعك عبر GPS، اكتب عنوانك الكامل هنا — أيهما يكفي.",
         return_to_technician: "إعادة إلى الفني",
-        btn_submit_insurance: "تأكيد سداد التأمين",
+        btn_submit_warranty: "تأكيد سداد الضمان",
         complete_order_title: "إتمام طلب شراء",
         complete_repair_title: "حجز فحص وصيانة",
         repair_checkout_subtitle: "حدد موقع الخدمة وجهاز التكييف المطلوب فحصه بواسطة الفني.",
@@ -2095,14 +2129,14 @@ const TRANSLATIONS = {
         selected_item: "المنتج / الخدمة المحددة",
         btn_confirm_order: "تأكيد الطلب",
         master_controls: "التحكم الرئيسي",
-        admin_dashboard_title: "لوحة تحكم إدارة كولينج آرت",
+        admin_dashboard_title: "لوحة تحكم إدارة PROMEX",
         admin_dashboard_desc: "إدارة طلبات العملاء وطلبات الصيانة الفنية",
         btn_create_staff: "إضافة موظف",
         btn_add_job: "إضافة وظيفة",
         btn_add_customer: "إضافة عميل",
         total_revenue: "إجمالي الإيرادات",
         registered_users: "العملاء",
-        active_insurance: "التأمينات النشطة",
+        active_warranty: "الضمانات النشطة",
         active_repairs: "الصيانة النشطة",
         registered_customers_title: "العملاء المسجلون",
         search_users_placeholder: "البحث بالاسم، اسم المستخدم، الهاتف...",
@@ -2159,11 +2193,11 @@ const TRANSLATIONS = {
         btn_accept_task: "قبول المهمة",
         btn_mark_done: "تحديد كمنجز",
         status_done: "منجز",
-        about_title: "عن كولينج آرت والسياسات الرسمية",
-        who_we_are_text: "كولينج آرت شركة مصرية تأسست في القاهرة، وتهدف إلى تقديم التميز الهندسي في حلول تكييف الهواء. نبيع أجهزة التكييف الإنفيرتر عالية الكفاءة، ونقدم خدمات الصيانة الفنية الطارئة على مدار 24 ساعة، ونوفر تغطية التأمين الشهري للأجهزة بأسعار مناسبة.",
-        about_desc: "تأسست شركة كولينج آرت في القاهرة - مصر، وتهدف إلى تقديم التميز الهندسي في حلول تكييف الهواء. بدءاً من أجهزة التكييف الإنفيرتر عالية الكفاءة إلى خدمات الصيانة الفنية الطارئة على مدار 24 ساعة وتغطية التأمين الشهري بأسعار مناسبة.",
-        terms_title: "تأمين التكييف الممتد لمدة عامين — الشروط والأحكام الكاملة",
-        terms_subtitle: "معتمد من كولينج آرت، مركز صيانة وموزع معتمد لأجهزة تكييف العربي",
+        about_title: "عن PROMEX والسياسات الرسمية",
+        who_we_are_text: "PROMEX شركة مصرية تأسست في القاهرة، وتهدف إلى تقديم التميز الهندسي في حلول تكييف الهواء. نبيع أجهزة التكييف الإنفيرتر عالية الكفاءة، ونقدم خدمات الصيانة الفنية الطارئة على مدار 24 ساعة، ونوفر تغطية الضمان الشهري للأجهزة بأسعار مناسبة.",
+        about_desc: "تأسست شركة PROMEX في القاهرة - مصر، وتهدف إلى تقديم التميز الهندسي في حلول تكييف الهواء. بدءاً من أجهزة التكييف الإنفيرتر عالية الكفاءة إلى خدمات الصيانة الفنية الطارئة على مدار 24 ساعة وتغطية الضمان الشهري بأسعار مناسبة.",
+        terms_title: "ضمان التكييف الممتد لمدة عامين — الشروط والأحكام الكاملة",
+        terms_subtitle: "معتمد من PROMEX، مركز صيانة وموزع معتمد لأجهزة تكييف العربي",
         terms_intro: "بمجرد انتهاء فترة ضمان المصنع الأصلية من العربي (1–2 سنة)، نقدم برنامج حماية مستمر مقابل ",
         terms_fee: "100 جنيه شهرياً، ولمدة تصل إلى سنتين إضافيتين",
         term_1: "يغطي البرنامج جميع أجزاء جهاز التكييف باستثناء وحدة التحكم عن بعد (الريموت) والوصلات/الأنابيب الخارجية.",
@@ -2171,23 +2205,20 @@ const TRANSLATIONS = {
         term_3: "يتضمن زيارة صيانة مجانية واحدة في بداية كل موسم. ولأي أعطال أخرى، يكفي فقط إرسال بلاغ صيانة.",
         term_4: "الإصلاحات، قطع الغيار، إعادة شحن الفريون، انتقال الفني، ونقل الجهاز تُقدم جميعها مجاناً بالكامل طوال فترة العامين.",
         please_note: "تنبيه هام",
-        void_warning: "يُعد اشتراك التأمين ملغياً وغير سارٍ في الحالات التالية:",
+        void_warning: "يُعد اشتراك الضمان ملغياً وغير سارٍ في الحالات التالية:",
         void_1: "عدم سداد الاشتراك الشهري المتفق عليه (100 جنيه) لمدة شهرين متتاليين.",
         void_2: "أي كشط أو مسح أو تعديل في تاريخ بدء الضمان المدون على البطاقة.",
-        void_3: "نقل الجهاز من العنوان الذي تم فحصه فيه أول مرة دون علم الشركة — النقل مسموح فقط عن طريق كولينج آرت مقابل رسوم متفق عليها مسبقاً.",
-        not_covered_title: "الأعمال غير المشمولة بالتأمين:",
+        void_3: "نقل الجهاز من العنوان الذي تم فحصه فيه أول مرة دون علم الشركة — النقل مسموح فقط عن طريق PROMEX مقابل رسوم متفق عليها مسبقاً.",
+        not_covered_title: "الأعمال غير المشمولة بالضمان:",
         not_covered_1: "أي عطل ناتج عن العبث بالجهاز — سواء من قِبل فني آخر أو من قِبل العميل نفسه.",
         not_covered_2: "أي عطل ناتج عن القوارض (الفئران).",
         not_covered_3: "أي عطل ناتج عن الكسر أو الحريق.",
         not_covered_4: "وحدة التحكم عن بعد (الريموت) والتوصيلات والكابلات الخارجية بين الوحدتين الداخلية والخارجية.",
-        auth_center_note: "كولينج آرت مركز صيانة معتمد من العربي برقم حساب مسجل. لبلاغات الصيانة استخدم صفحة ",
-        or_call_report: "أو اتصل بنا لإرسال البلاغ عبر الهاتف.",
+        auth_center_note: "PROMEX مركز صيانة معتمد من العربي برقم حساب مسجل. لبلاغات الصيانة افتح ",
         who_we_are_title: "من نحن",
         who_we_are_subtitle: "جميع الحسابات المسجلة في مؤسستنا — بالاسم والوظيفة",
         technicians_header: "الفريق الفني",
         hr_header: "فريق خدمة العملاء",
-        contact_title: "تواصل مع كولينج آرت",
-        contact_subtitle: "تواصل مع فريق الطوارئ أو الخط الساخن للطلبات",
         email_us: "راسلنا عبر البريد",
         call_hotline: "اتصل بالخط الساخن",
         whatsapp_live: "واتساب مباشر",
@@ -2206,14 +2237,14 @@ const TRANSLATIONS = {
         btn_reset: "إعادة ضبط",
         btn_delete: "حذف",
         btn_logout: "تسجيل الخروج",
-        logout_confirm_msg: "هل أنت تأكد من أنك تريد تسجيل الخروج من حساب كولينج آرت؟",
+        logout_confirm_msg: "هل أنت تأكد من أنك تريد تسجيل الخروج من حساب PROMEX؟",
         btn_login_signup: "تسجيل الدخول / إنشاء حساب",
         leave_feedback: "إضافة تقييم",
         feedback_satisfied: "راضٍ عن الخدمة",
         feedback_issue: "يوجد ملاحظة",
         needs_technician: "بانتظار فني",
-        company_name: "كولينج آرت",
-        footer_rights: "© 2026 كولينج آرت. جميع الحقوق محفوظة.",
+        company_name: "PROMEX",
+        footer_rights: "© 2026 PROMEX. جميع الحقوق محفوظة.",
         forgot_password: "نسيت كلمة السر؟",
         fp_title: "إعادة تعيين كلمة السر",
         fp_desc: "سجّل الدخول برقم هاتفك المسجل لإعادة تعيين كلمة السر.",
@@ -2239,9 +2270,9 @@ const TRANSLATIONS = {
         negative_ratings: "تقييمات سلبية",
         total_tasks: "إجمالي المهام",
         removed_badge: "محذوف",
-        repair_insurance_cta_t: "أمّن الوحدة التي تم إصلاحها",
-        repair_insurance_cta_d: "غطِّ الأعطال والمشاكل الكهربائية وتسريبات الفريون مقابل 100 جنيه فقط شهرياً.",
-        btn_view_insurance: "عرض خطة التأمين"
+        repair_warranty_cta_t: "أمّن الوحدة التي تم إصلاحها",
+        repair_warranty_cta_d: "غطِّ الأعطال والمشاكل الكهربائية وتسريبات الفريون مقابل 100 جنيه فقط شهرياً.",
+        btn_view_warranty: "عرض خطة الضمان"
     }
 };
 
@@ -2277,7 +2308,7 @@ const SERVICE_TRANSLATIONS = {
     's2': { name: 'إعادة شحن فريون بالكامل (R410A / R22)', desc: 'فحص كامل للضغط، كشف التسريبات، وإعادة شحن الفريون بالكامل.' },
     's3': { name: 'غسيل كيميائي عميق للمبخر والملفات', desc: 'غسيل بمضخة ضغط عالي، معالجة الفلاتر بمضاد البكتيريا، وتسليك الصرف.' },
     's4': { name: 'فك وتثبيت تكييف بالكامل', desc: 'نقل احترافي يشمل عزل المواسير النحاسية واختبار التشغيل.' },
-    's5': { name: 'تأمين حماية كولينج آرت', desc: 'خطة حماية شهرية تغطي الأعطال والمشاكل الكهربائية وتسريبات الفريون — 100 جنيه شهرياً لمدة تصل إلى سنتين. ادفع عبر انستا باي أو فودافون كاش.' }
+    's5': { name: 'ضمان PROMEX', desc: 'خطة حماية شهرية تغطي الأعطال والمشاكل الكهربائية وتسريبات الفريون — 100 جنيه شهرياً لمدة تصل إلى سنتين. ادفع عبر انستا باي أو فودافون كاش.' }
 };
 
 function getLocationLabel(location) {
@@ -2294,8 +2325,8 @@ const applianceCopy = {
     products_subtitle:['Browse by appliance or search by model.','اختر نوع الجهاز أو ابحث بالموديل.'],
     search_products_placeholder:['Search products…','ابحث عن منتج…'],
     btn_order_unit:['Order product','اطلب المنتج'],
-    who_we_are_text:['Cooling Art provides home appliance sales and repairs.','كولينج آرت لبيع وصيانة الأجهزة المنزلية.'],
-    auth_center_note:['For service enquiries, visit ','للاستفسار عن خدماتنا، تفضل بزيارة ']
+    who_we_are_text:['PROMEX provides home appliance sales and repairs.','PROMEX لبيع وصيانة الأجهزة المنزلية.'],
+    auth_center_note:['For service enquiries, open ','للاستفسار عن خدماتنا، افتح ']
 };
 function t(key, fallback = '') {
     const lang = state.currentLang || 'en';
@@ -2355,10 +2386,10 @@ function applyLanguage() {
 // so anything rendered later is translated as well. English mode is untouched.
 const AR_UI = {
     // ----- page / layout -----
-    'Cooling Art - Premium AC Sales, Technical Fix & Insurance': 'كولينج آرت - بيع التكييفات المتميزة والصيانة الفنية والتأمين',
+    'PROMEX - Premium AC Sales, Technical Fix & Warranty': 'PROMEX - بيع التكييفات المتميزة والصيانة الفنية والضمان',
     'Toggle Theme': 'تبديل المظهر',
     'Service Areas': 'مناطق الخدمة',
-    'Areas customers can choose when booking a repair, ordering a unit, or paying insurance. Add one below and it shows up instantly.': 'المناطق التي يمكن للعملاء اختيارها عند حجز صيانة أو طلب وحدة أو سداد التأمين. أضف منطقة بالأسفل وستظهر فوراً.',
+    'Areas customers can choose when booking a repair, ordering a unit, or paying warranty. Add one below and it shows up instantly.': 'المناطق التي يمكن للعملاء اختيارها عند حجز صيانة أو طلب وحدة أو سداد الضمان. أضف منطقة بالأسفل وستظهر فوراً.',
     'Add Area': 'إضافة منطقة',
     'New area name, e.g., Shubra': 'اسم المنطقة الجديدة، مثال: شبرا',
     'InstaPay': 'إنستاباي',
@@ -2372,7 +2403,7 @@ const AR_UI = {
     'e.g., INSTA-99214 or 01012345678': 'مثال: INSTA-99214 أو 01012345678',
     'e.g., Carrier Inverter 2.25 HP (Living Room)': 'مثال: كاريير إنفيرتر 2.25 حصان (غرفة المعيشة)',
     'Master Controls': 'التحكم الرئيسي',
-    'Cooling Art Admin Dashboard': 'لوحة تحكم كولينج آرت',
+    'PROMEX Admin Dashboard': 'لوحة تحكم PROMEX',
     'Manage customer orders and technical repair requests': 'إدارة طلبات العملاء وطلبات الصيانة الفنية',
     'Create Staff Account': 'إنشاء حساب موظف',
     'Create Customer Services and Technician accounts (head admin only)': 'إنشاء حسابات خدمة العملاء والفنيين (للمسؤول الرئيسي فقط)',
@@ -2416,7 +2447,7 @@ const AR_UI = {
     'Issue Reported': 'تم الإبلاغ عن مشكلة', 'Satisfied': 'راضٍ', 'Leave Feedback': 'اترك تقييماً',
     'Total Revenue': 'إجمالي الإيرادات', 'Reset': 'إعادة ضبط',
     'Revenue is currently counted from the last reset.': 'يتم احتساب الإيرادات حالياً منذ آخر إعادة ضبط.',
-    'Registered Users': 'المستخدمون المسجلون', 'Active Insurance': 'التأمين النشط', 'Active Repairs': 'الصيانات النشطة',
+    'Registered Users': 'المستخدمون المسجلون', 'Active Warranty': 'الضمان النشط', 'Active Repairs': 'الصيانات النشطة',
     'Only the head admin can create Customer Services and Technician accounts. These roles never go through the public signup form.': 'المسؤول الرئيسي فقط يمكنه إنشاء حسابات خدمة العملاء والفنيين. هذه الأدوار لا تُنشأ عبر نموذج التسجيل العام.',
     'Customer Services': 'خدمة العملاء', 'Technician': 'فني صيانة', 'All Users': 'كل المستخدمين', 'N/A': 'غير متاح',
     'Active Right Now': 'نشطة الآن', 'Nothing on your plate': 'لا توجد مهام لديك',
@@ -2431,8 +2462,8 @@ const AR_UI = {
     'On The Way': 'في الطريق', 'Inspection Requested': 'تم طلب المعاينة', 'Pending Dispatch': 'قيد الإرسال',
     'Active / Verified': 'نشط / موثق', 'High': 'عالية', 'Normal': 'عادية', 'Urgent': 'عاجلة',
     // ----- orders / items -----
-    'Protection Insurance': 'تأمين الحماية', 'Month you are paying for': 'الشهر الذي تدفع عنه', 'Monthly Protection Insurance': 'تأمين الحماية الشهري',
-    'Monthly Unit Protection Insurance': 'تأمين حماية الوحدة الشهري', 'Test AC Unit Diagnostic Visit': 'زيارة تشخيص تجريبية للتكييف',
+    'Warranty': 'الضمان', 'Month you are paying for': 'الشهر الذي تدفع عنه', 'Monthly Warranty': 'الضمان الشهري',
+    'Monthly Unit Warranty': 'ضمان الوحدة الشهري', 'Test AC Unit Diagnostic Visit': 'زيارة تشخيص تجريبية للتكييف',
     '100 EGP / Month': '100 جنيه / شهرياً', 'Other Area': 'منطقة أخرى'
 };
 Object.assign(AR_UI, {
@@ -2491,7 +2522,6 @@ Object.assign(AR_UI, {
     'You can only update your own assigned tasks.': 'يمكنك تحديث المهام المعيّنة لك فقط.',
     'You can only decline your own assigned tasks.': 'يمكنك رفض المهام المعيّنة لك فقط.',
     'Only a task you have not yet accepted can be declined.': 'يمكن رفض المهمة التي لم تقبلها بعد فقط.',
-    'Thank you! Your message has been routed to Cooling Art support.': 'شكراً لك! تم توجيه رسالتك إلى دعم كولينج آرت.',
     'Only the head admin can delete orders.': 'المسؤول الرئيسي فقط يمكنه حذف الطلبات.',
     'Only the head admin can reset revenue.': 'المسؤول الرئيسي فقط يمكنه إعادة ضبط الإيرادات.',
     'Total revenue has been reset.': 'تمت إعادة ضبط إجمالي الإيرادات.'
@@ -2507,7 +2537,7 @@ Object.assign(AR_UI, {
     'Chats': 'المحادثات',
     'Access restricted to the support team only.': 'الدخول مقصور على فريق الدعم فقط.',
     'Registered customers and every order & repair request in the system.': 'العملاء المسجلون وكل الطلبات وبلاغات الصيانة في النظام.',
-    'Customer conversations from the Contact Us bot.': 'محادثات العملاء من مساعد تواصل معنا.',
+    'Customer conversations from the support chat.': 'محادثات العملاء من مساعد الدعم.',
     'Gallery': 'معرض الصور',
     'Image URL to add...': 'رابط الصورة الجديدة...',
     'Add Image': 'إضافة صورة',
@@ -2690,7 +2720,7 @@ Object.assign(AR_UI, {
     'Chat history': 'سجل المحادثات',
     'New chats': 'محادثات جديدة',
     'View only': 'عرض فقط',
-    'Conversations from the Contact Us bot. Any Customer Services agent can open a chat and answer it; the admin sees who answered.': 'محادثات من مساعد تواصل معنا. يمكن لأي موظف خدمة عملاء فتح المحادثة والرد عليها؛ ويرى المسؤول من قام بالرد.',
+    'Conversations from the support chat. Any Customer Services agent can open a chat and answer it; the admin sees who answered.': 'محادثات من مساعد الدعم. يمكن لأي موظف خدمة عملاء فتح المحادثة والرد عليها؛ ويرى المسؤول من قام بالرد.',
     'Download Excel': 'تحميل إكسل',
     'Export to Excel': 'تصدير إلى إكسل',
     'From date': 'من تاريخ',
@@ -2788,6 +2818,8 @@ function getCurrentRoute() {
 }
 
 function navigateTo(viewId, fromHistory = false) {
+    if (viewId === 'insurance') viewId = 'warranty'; // previously bookmarked page
+    if (viewId === 'contact') { viewId = 'home'; openSupportLinks(); }
     const serviceRoute = /^service\/(.+)$/.exec(String(viewId));
     serviceFocusId = serviceRoute ? decodeURIComponent(serviceRoute[1]) : null;
     if (serviceRoute) viewId = 'tech-fix';
@@ -2834,7 +2866,7 @@ function navigateTo(viewId, fromHistory = false) {
         return;
     }
 
-    if (viewId === 'insurance' && !canImportCustomers()) {
+    if (viewId === 'warranty' && !canImportCustomers()) {
         showToast('Access restricted to administrators only.', 'error');
         try { history.replaceState({ view: 'home' }, '', '#home'); } catch (e) { }
         navigateTo('home', true);
@@ -2908,7 +2940,7 @@ function navigateTo(viewId, fromHistory = false) {
     // Remember the current view so a page refresh reopens it instead of bouncing to Home
     sessionStorage.setItem('ca_last_view', route);
 
-    const views = ['home', 'products', 'tech-fix', 'customer-log', 'arabi', 'map', 'insurance', 'payments', 'chats', 'admin-dashboard', 'tech-home', 'tech-dashboard', 'customer-dashboard', 'about', 'reviews', 'who-are-we', 'contact'];
+    const views = ['home', 'products', 'tech-fix', 'customer-log', 'arabi', 'map', 'warranty', 'payments', 'chats', 'admin-dashboard', 'tech-home', 'tech-dashboard', 'customer-dashboard', 'about', 'reviews', 'who-are-we'];
 
     views.forEach(v => {
         const el = document.getElementById(`view-${v}`);
@@ -2944,18 +2976,17 @@ function navigateTo(viewId, fromHistory = false) {
     if (viewId === 'customer-dashboard') renderCustomerDashboard();
     if (viewId === 'who-are-we') renderWhoWeAreDetails();
     if (viewId === 'reviews') renderReviewsPage();
-    if (viewId === 'contact') renderContactPage();
     if (viewId === 'customer-log' || viewId === 'chats') renderAdminDashboard();
     if (viewId === 'about') renderPolicies();
     if (viewId === 'arabi') renderArabiPage();
     if (viewId === 'map') renderMapPage();
-    if (viewId === 'insurance') renderInsurancePage();
+    if (viewId === 'warranty') renderWarrantyPage();
     if (viewId === 'payments') renderPaymentsPage();
 }
 
 // Returns the id (without the "view-" prefix) of whichever section is currently visible
 function getCurrentViewId() {
-    const views = ['home', 'products', 'tech-fix', 'customer-log', 'arabi', 'map', 'insurance', 'payments', 'chats', 'admin-dashboard', 'tech-home', 'tech-dashboard', 'customer-dashboard', 'about', 'reviews', 'who-are-we', 'contact'];
+    const views = ['home', 'products', 'tech-fix', 'customer-log', 'arabi', 'map', 'warranty', 'payments', 'chats', 'admin-dashboard', 'tech-home', 'tech-dashboard', 'customer-dashboard', 'about', 'reviews', 'who-are-we'];
     for (const v of views) {
         const el = document.getElementById(`view-${v}`);
         if (el && !el.classList.contains('hidden')) return v;
@@ -2970,7 +3001,7 @@ function refreshCurrentView() {
     if (current === 'tech-fix') renderTechServices();
     if (current === 'arabi') renderArabiPage();
     if (current === 'map') renderMapPage();
-    if (current === 'insurance') renderInsurancePage();
+    if (current === 'warranty') renderWarrantyPage();
     if (current === 'payments') renderPaymentsPage();
     if (current === 'admin-dashboard') renderAdminDashboard();
     if (current === 'tech-home') renderTechHome();
@@ -2978,7 +3009,6 @@ function refreshCurrentView() {
     if (current === 'customer-dashboard') renderCustomerDashboard();
     if (current === 'who-are-we') renderWhoWeAreDetails();
     if (current === 'reviews') renderReviewsPage();
-    if (current === 'contact') renderContactPage();
     if (current === 'about') renderPolicies();
     renderAuthBox();
     applyRoleBasedNav();
@@ -3075,7 +3105,7 @@ function toggleAuthMode(mode) {
     if (mode === 'login') {
         tabLogin.className = 'py-2 rounded-lg bg-white dark:bg-slate-700 shadow text-sky-500';
         tabSignup.className = 'py-2 rounded-lg text-slate-500';
-        submitBtn.innerText = t('btn_login', 'Login to Cooling Art');
+        submitBtn.innerText = t('btn_login', 'Login to PROMEX');
         extraFields.classList.add('hidden');
         document.getElementById('authFullName').required = false;
         document.getElementById('authWhatsApp').required = false;
@@ -3522,6 +3552,27 @@ function ensureHomeGallerySection() {
     hero.appendChild(wrap);
 }
 
+// Layouts for the three original banners with lettering in the photos.
+// Keep the full originals in the gallery, including the admin upload IDs.
+function homeSlide(g) {
+    const frame = ({
+        'IMG-20261008-209256':'intro',
+        'IMG-20261030-257189':'installation',
+        'AC-20261107-687228':'team'
+    })[g.id];
+    const title = frame === 'intro' ? '' : frame === 'team' ? L('Our team','فريقنا') :
+        frame === 'installation' ? L('AC installation','تركيب التكييف') : g.title || 'PROMEX';
+    const photo = `<img src="${escapeHtml(g.url)}" onerror="this.onerror=null;this.src=PRODUCT_PLACEHOLDER_IMG" class="w-full object-cover select-none ${frame ? '' : 'home-hero-img'}" alt="${escapeHtml(title)}">`;
+    if (!frame) return `<div class="w-full shrink-0">${photo}</div>`;
+    return `<div class="w-full shrink-0 home-hero-img hero-frame hero-${frame}">
+        ${photo}
+        ${frame === 'intro' ? `<div class="hero-copy">
+            <span dir="ltr" class="promex">PROME<b>X</b></span>
+            <span dir="auto">${escapeHtml(t('hero_title_2'))}</span>
+        </div>` : ''}
+    </div>`;
+}
+
 function renderHomeGallery() {
     ensureHomeGallerySection();
     const box = document.getElementById('homeGallerySection');
@@ -3531,18 +3582,12 @@ function renderHomeGallery() {
     const images = loadHomeGallery();
     if (galleryIndex > images.length - 1) galleryIndex = 0;
 
-    const slides = images.map(g => `
-        <div class="w-full shrink-0">
-            <img src="${escapeHtml(g.url)}" onerror="this.onerror=null;this.src=PRODUCT_PLACEHOLDER_IMG" class="home-hero-img w-full object-cover select-none" alt="${escapeHtml(g.title || 'Cooling Art')}">
-        </div>`).join('');
+    const slides = images.map(homeSlide).join('');
     // A clone of the FIRST slide appended after the real last one — lets the
     // track keep sliding forward at the wrap point (…→last→[clone of 1]) and
     // then snap back to the real first slide instantly, so the loop reads as
     // one continuous forward motion (1→2→3→1→2→3…) with no rewind.
-    const loopSlide = images.length > 1 ? `
-        <div class="w-full shrink-0">
-            <img src="${escapeHtml(images[0].url)}" onerror="this.onerror=null;this.src=PRODUCT_PLACEHOLDER_IMG" class="home-hero-img w-full object-cover select-none" alt="${escapeHtml(images[0].title || 'Cooling Art')}">
-        </div>` : '';
+    const loopSlide = images.length > 1 ? homeSlide(images[0]) : '';
 
     // Small dot bar at the bottom of the image — manual navigation only,
     // the images themselves are never repeated here.
@@ -3554,7 +3599,7 @@ function renderHomeGallery() {
     <div dir="ltr">
         <div class="relative group overflow-hidden">
             <div id="homeGalleryTrack" class="flex transition-transform duration-700 ease-in-out" style="transform: translateX(-${galleryIndex * 100}%);">
-                ${slides || (canEdit ? `<div class="w-full p-10 text-center text-xs text-slate-400">${L('No images yet — add one from the Admin account.', 'لا توجد صور بعد — أضفها من حساب المسؤول.')}</div>` : '<div class="w-full shrink-0"><img class="home-hero-img w-full object-cover" src="images/1.jpeg" alt="Cooling Art AC service"></div>')}${loopSlide}
+                ${slides || (canEdit ? `<div class="w-full p-10 text-center text-xs text-slate-400">${L('No images yet — add one from the Admin account.', 'لا توجد صور بعد — أضفها من حساب المسؤول.')}</div>` : '<div class="w-full shrink-0"><img class="home-hero-img w-full object-cover" src="images/1.jpeg" alt="PROMEX AC service"></div>')}${loopSlide}
             </div>
             ${images.length > 1 ? `
             <button type="button" onclick="stepHomeGallery()" class="absolute right-3 top-1/2 -translate-y-1/2 w-10 h-10 rounded-full bg-black/50 hover:bg-sky-500 text-white flex items-center justify-center transition opacity-0 group-hover:opacity-100" title="${L('Next', 'التالي')}"><i class="fa-solid fa-chevron-right"></i></button>
@@ -3804,7 +3849,7 @@ function renderTechServices() {
     if (focused) repairAppliance = applianceOf(focused);
     if (!types.includes(repairAppliance)) repairAppliance = types[0];
     const applianceBooking = repairAppliance !== 'ac';
-    document.getElementById('repairInsuranceShortcut')?.classList.toggle('hidden',applianceBooking);
+    document.getElementById('repairWarrantyShortcut')?.classList.toggle('hidden',applianceBooking);
     const subtitle = document.querySelector('#view-tech-fix [data-i18n="tech_fix_subtitle"]');
     if (subtitle) subtitle.textContent = applianceBooking ?
         L('Choose your appliance to book a repair.', 'اختر نوع الجهاز لحجز الصيانة.') : t('tech_fix_subtitle');
@@ -3838,12 +3883,12 @@ function renderTechServices() {
             <div>
                 <div class="h-48 overflow-hidden bg-slate-100 relative">
                     <img src="${escapeHtml(mediaSrc(s.image) || PRODUCT_PLACEHOLDER_IMG)}" onerror="this.onerror=null;this.src=PRODUCT_PLACEHOLDER_IMG" class="w-full h-full object-cover group-hover:scale-105 transition duration-500">
-                    
-                    
+
+
                 </div>
                 ${canEdit ? `<div class="flex items-center justify-end gap-2 px-4 pt-3"><button type="button" onclick="copyServiceLink('${s.id}')" class="w-8 h-8 rounded-full bg-emerald-50 dark:bg-slate-800 text-emerald-600 hover:bg-emerald-500 hover:text-white flex items-center justify-center transition" title="${L('Copy direct link to this service', 'نسخ رابط مباشر لهذه الخدمة')}"><i class="fa-solid fa-link text-xs"></i></button><button type="button" onclick="openEditServiceModal('${s.id}')" class="w-8 h-8 rounded-full bg-sky-50 dark:bg-slate-800 text-sky-600 hover:bg-sky-500 hover:text-white flex items-center justify-center transition" title="${L('Edit service', 'تعديل الخدمة')}"><i class="fa-solid fa-pen text-xs"></i></button><button type="button" onclick="removeService('${s.id}')" class="w-8 h-8 rounded-full bg-red-50 dark:bg-slate-800 text-red-500 hover:bg-red-500 hover:text-white flex items-center justify-center transition" title="${L('Remove service', 'حذف الخدمة')}"><i class="fa-solid fa-trash-can text-xs"></i></button></div>` : ''}
                 <div class="p-5 space-y-2">
-                    <span class="inline-block bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 text-[10px] font-bold px-2.5 py-1 rounded-full uppercase">${s.id === 's5' ? L('Insurance', 'تأمين') : L('Repair Service', 'خدمة صيانة')}</span>
+                    <span class="inline-block bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 text-[10px] font-bold px-2.5 py-1 rounded-full uppercase">${s.id === 's5' ? L('Warranty', 'ضمان') : L('Repair Service', 'خدمة صيانة')}</span>
                     ${applianceBadge(s,true)}
                     <h3 class="font-bold text-base leading-snug">${escapeHtml(tr ? tr.name : s.name)}</h3>
                     <p class="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">${escapeHtml(tr ? tr.desc : (s.desc || ''))}</p>
@@ -3925,7 +3970,7 @@ function bookServiceById(id) {
     const s = state.services.find(x => x.id === id);
     if (!s) return;
     if (s.id === 's5') {
-        openInsuranceModal();
+        openWarrantyModal();
         return;
     }
     openOrderCheckout(s.name,s.price,'Tech Fix Service',applianceOf(s),s.id);
@@ -4197,7 +4242,7 @@ function renderPolicies() {
                 <div>${lbl(L('Highlighted fee text', 'نص الرسوم المميز'))}${input('polFee', p.fee)}</div>
                 <div>${lbl(L('What the plan covers', 'ما يغطيه البرنامج') + ' — ' + hint)}${area('polTerms', p.terms.join('\n'), 5)}</div>
                 <div>${lbl(L('"Void" warning heading', 'عنوان حالات الإلغاء'))}${input('polVoidTitle', p.voidTitle)}</div>
-                <div>${lbl(L('Cases where the plan is void', 'حالات إلغاء التأمين') + ' — ' + hint)}${area('polVoids', p.voids.join('\n'), 4)}</div>
+                <div>${lbl(L('Cases where the plan is void', 'حالات إلغاء الضمان') + ' — ' + hint)}${area('polVoids', p.voids.join('\n'), 4)}</div>
                 <div>${lbl(L('"Not covered" heading', 'عنوان الأعمال غير المشمولة'))}${input('polNotCoveredTitle', p.notCoveredTitle)}</div>
                 <div>${lbl(L('Work not covered', 'الأعمال غير المشمولة') + ' — ' + hint)}${area('polNotCovered', p.notCovered.join('\n'), 5)}</div>
                 <div>${lbl(L('\"Who we are\" heading', 'عنوان \"من نحن\"'))}${input('polWhoTitle', p.whoTitle)}</div>
@@ -4257,7 +4302,7 @@ function renderPolicies() {
         </div>
 
         <p class="text-xs sm:text-sm font-semibold text-slate-500 dark:text-slate-400 pt-4 border-t border-slate-100 dark:border-slate-800 leading-relaxed">
-            <span>${escapeHtml(t('auth_center_note'))}</span><a href="javascript:void(0)" onclick="navigateTo('contact')" class="text-sky-500 font-extrabold hover:underline">${escapeHtml(t('nav_contact'))}</a> <span>${escapeHtml(t('or_call_report'))}</span>
+            ${escapeHtml(t('auth_center_note'))}<button type="button" onclick="openSupportLinks()" class="text-sky-500 font-extrabold hover:underline">${L('support chat','محادثة الدعم')}</button>.
         </p>
     </div>`;
 }
@@ -4267,9 +4312,9 @@ function clearCheckoutErrors() {
     if (txErr) txErr.classList.add('hidden');
     const unitErr = document.getElementById('orderRepairUnitError');
     if (unitErr) unitErr.classList.add('hidden');
-    const insErr = document.getElementById('insuranceTxRefError');
+    const insErr = document.getElementById('warrantyTxRefError');
     if (insErr) insErr.classList.add('hidden');
-    const serialErr = document.getElementById('insuranceUnitRefError');
+    const serialErr = document.getElementById('warrantyUnitRefError');
     if (serialErr) serialErr.classList.add('hidden');
 }
 
@@ -4612,7 +4657,7 @@ function submitOrderCheckout(e) {
         itemTitle: itemTitle,
         amount: amount,
         type: pendingCheckoutOrder.type,
-        insurancePaid: isRepair ? 'N/A' : 'Optional',
+        warrantyPaid: isRepair ? 'N/A' : 'Optional',
         gateway: gateway,
         transactionRef: isRepair ? '' : ((document.getElementById('orderCheckoutTxRef') || {}).value || '').trim(),
         paymentStatus: (!isRepair && Number(amount) > 0) ? 'pending' : 'none', // admin approves it on the Payments page
@@ -4680,7 +4725,7 @@ function createTaskFromOrder(order) {
 function getLinkedTaskForOrder(orderId) {
     const orderTask = state.tasks.find(t => t.orderId === orderId);
     if (orderTask) return orderTask;
-    const arabiRoot = state.tasks.find(t => t.source === 'arabi' && !t.parentTaskId && t.id === orderId);
+    const arabiRoot = state.tasks.find(t => ['arabi','sheet'].includes(t.source) && !t.parentTaskId && t.id === orderId);
     return arabiRoot ? getArabiCurrentTask(arabiRoot) : undefined;
 }
 
@@ -4727,6 +4772,7 @@ function renderOrderTaskBadgeBase(orderId) {
             : '';
         return `<span class="block text-[9px] font-extrabold text-emerald-600 dark:text-emerald-400 uppercase tracking-wide"><i class="fa-solid fa-circle-check"></i> ${L('Done', 'منجز')}${formatTaskAssignees(task) ? ` — ${formatTaskAssignees(task)}` : ''}${at ? ` · ${escapeHtml(formatDateTime(at))}` : ''}</span>${renderRepairPhotosIcon(task, true)}${returnBlock}`;
     }
+    if (task.arabiDisposition) return `<span class="block text-xs font-bold text-indigo-500">${dispositionLabel(task)}</span>`;
     if (isTaskLate(task)) {
         return `${phaseLine}<span class="block mt-1 text-[9px] font-extrabold text-red-600 dark:text-red-400 uppercase tracking-wide"><i class="fa-solid fa-triangle-exclamation"></i> ${L('Late', 'متأخر')} — ${L('Needs Technician', 'بحاجة لفني')}</span>`;
     }
@@ -4873,7 +4919,7 @@ function renderWhoWeAreDetails() {
             </div>
         </div>`).join('');
     headBox.innerHTML = (heads.length || executives.length)
-        ? whoSectionTitle('fa-crown', L('Leadership', 'القيادة'), L('Management of Cooling Art', 'إدارة كولينج آرت')) +
+        ? whoSectionTitle('fa-crown', L('Leadership', 'القيادة'), L('Management of PROMEX', 'إدارة PROMEX')) +
           `<div class="grid grid-cols-1 ${heads.length && executives.length ? 'lg:grid-cols-2' : ''} gap-5">${headCards}${execCards}</div>`
         : '';
 
@@ -5177,7 +5223,7 @@ function renderAboutVideos(allVideos) {
                 </div>
                 <div>
                     <h3 class="font-extrabold text-lg sm:text-xl text-slate-900 dark:text-white">${L('Our Videos', 'فيديوهاتنا')}</h3>
-                    <p class="text-xs sm:text-sm font-semibold text-slate-400 mt-0.5">${L('See how Cooling Art works', 'شاهد كيف تعمل كولينج آرت')}</p>
+                    <p class="text-xs sm:text-sm font-semibold text-slate-400 mt-0.5">${L('See how PROMEX works', 'شاهد كيف تعمل PROMEX')}</p>
                 </div>
             </div>
             ${videoFocusId ? `
@@ -5292,7 +5338,7 @@ async function handleAddVideoSubmit(e) {
     }
 }
 
-// ================= CONTACT PAGE (editable by head admin & admin) =================
+// Support links and admin settings inside the assistant.
 const DEFAULT_CONTACT = { email: 'support@coolingart.com', phone: '+20 100 123 4567', whatsapp: '+20 100 123 4567' };
 
 function loadContactInfo() {
@@ -5305,54 +5351,49 @@ function loadContactInfo() {
 
 // "010 0123 4567" / "+20 100..." -> international digits for tel: and wa.me links.
 function toInternationalDigits(value) {
-    let digits = String(value || '').replace(/\D/g, '');
+    let digits = toAsciiDigits(String(value || '')).replace(/\D/g, '');
     if (digits.startsWith('00')) digits = digits.slice(2);
     else if (digits.startsWith('0')) digits = '20' + digits.slice(1);
     return digits;
 }
 
-function renderContactPage() {
-    const box = document.getElementById('contactCards');
+function renderSupportLinks() {
+    const box = document.getElementById('botSupportLinks');
     if (!box) return;
     const info = loadContactInfo();
-    const cardCls = 'p-4 rounded-2xl bg-slate-50 dark:bg-slate-800 hover:bg-sky-50 dark:hover:bg-slate-700 transition flex flex-col items-center text-center space-y-2 border border-slate-200 dark:border-slate-700';
-    box.innerHTML = `
-        <a href="mailto:${escapeHtml(info.email)}" class="${cardCls}">
-            <i class="fa-solid fa-envelope text-sky-500 text-2xl"></i>
-            <span class="text-xs font-bold">${escapeHtml(t('email_us', 'Email Us'))}</span>
-            <span class="text-[10px] text-slate-400 break-all">${escapeHtml(info.email)}</span>
-        </a>
-        <a href="tel:+${toInternationalDigits(info.phone)}" class="${cardCls}">
-            <i class="fa-solid fa-phone text-sky-500 text-2xl"></i>
-            <span class="text-xs font-bold">${escapeHtml(t('call_hotline', 'Call Hotline'))}</span>
-            <span class="text-[10px] text-slate-400" dir="ltr">${escapeHtml(info.phone)}</span>
-        </a>
-        <a href="https://wa.me/${toInternationalDigits(info.whatsapp)}" target="_blank" rel="noopener noreferrer"
-            class="p-4 rounded-2xl bg-emerald-50 dark:bg-emerald-950/40 hover:bg-emerald-100 transition flex flex-col items-center text-center space-y-2 border border-emerald-200 dark:border-emerald-800">
-            <i class="fa-brands fa-whatsapp text-emerald-500 text-2xl"></i>
-            <span class="text-xs font-bold text-emerald-700 dark:text-emerald-400">${escapeHtml(t('whatsapp_live', 'WhatsApp Live'))}</span>
-            <span class="text-[10px] text-emerald-600 dark:text-emerald-500" dir="ltr">${escapeHtml(info.whatsapp)}</span>
-        </a>`;
-
-    const form = document.getElementById('contactEditBox');
-    if (!form) return;
-    const canEdit = canEditAbout();
-    form.classList.toggle('hidden', !canEdit);
-    if (!canEdit) return;
-    const setText = (id, en, ar) => { const el = document.getElementById(id); if (el) el.textContent = L(en, ar); };
-    setText('contactEditTitle', 'Edit contact details', 'تعديل بيانات التواصل');
-    setText('contactEditEmailLabel', 'Email', 'البريد الإلكتروني');
-    setText('contactEditPhoneLabel', 'Hotline', 'الخط الساخن');
-    setText('contactEditWhatsappLabel', 'WhatsApp', 'واتساب');
-    const saveLabel = document.querySelector('#contactEditSave span');
-    if (saveLabel) saveLabel.textContent = L('Save', 'حفظ');
-    // Don't overwrite what the admin is typing while the form is focused.
-    if (!form.contains(document.activeElement)) {
-        document.getElementById('contactEditEmail').value = info.email;
-        document.getElementById('contactEditPhone').value = info.phone;
-        document.getElementById('contactEditWhatsapp').value = info.whatsapp;
-    }
+    const link = (icon,label,value,href) => `<a href="${escapeHtml(href)}" target="_blank" rel="noopener noreferrer">
+        <i class="${icon}"></i><span>${label}<bdi dir="ltr">${escapeHtml(value)}</bdi></span></a>`;
+    box.innerHTML =
+        link('fa-solid fa-phone',t('call_hotline'),info.phone,'tel:+'+toInternationalDigits(info.phone)) +
+        link('fa-brands fa-whatsapp','WhatsApp',info.whatsapp,'https://wa.me/'+toInternationalDigits(info.whatsapp)) +
+        link('fa-solid fa-envelope',t('email_us'),info.email,'mailto:'+info.email) +
+        (canEditAbout() ? `<button type="button" onclick="editSupportLinks()"><i class="fa-solid fa-pen"></i> ${L('Edit details','تعديل البيانات')}</button>` : '');
 }
+
+function openSupportLinks() {
+    initContactBot();
+    if (document.getElementById('contactBotPanel').classList.contains('hidden')) toggleContactBot();
+    renderSupportLinks();
+    document.getElementById('botSupport').open = true;
+}
+
+function editSupportLinks() {
+    if (!canEditAbout()) return;
+    const info = loadContactInfo();
+    const field = (name,type,label,value) => `<label class="block space-y-1">${label}
+        <input type="${type}" id="contactEdit${name}" required dir="ltr" maxlength="${type==='email'?80:30}"
+            value="${escapeHtml(value)}" class="${EDIT_INPUT_CLS}"></label>`;
+    document.getElementById('contactBotPanel').classList.add('hidden');
+    openDynamicModal(`<form onsubmit="handleContactEditSubmit(event)" class="space-y-4">
+        <div class="flex justify-between"><strong>${L('Chatbot support details','بيانات الدعم في المحادثة')}</strong>
+        <button type="button" onclick="closeDynamicModal()"><i class="fa-solid fa-xmark"></i></button></div>
+        ${field('Email','email',L('Email','البريد الإلكتروني'),info.email)}
+        ${field('Phone','tel',L('Hotline','الخط الساخن'),info.phone)}
+        ${field('Whatsapp','tel','WhatsApp',info.whatsapp)}
+        <button class="px-5 py-3 rounded-xl font-bold bg-sky-600 text-white">${L('Save','حفظ')}</button>
+    </form>`);
+}
+
 
 function handleContactEditSubmit(e) {
     e.preventDefault();
@@ -5374,7 +5415,8 @@ function handleContactEditSubmit(e) {
     appStorage.setItem('ca_contact', JSON.stringify({ email, phone, whatsapp }));
     showToast(L('Contact details updated.', 'تم تحديث بيانات التواصل.'), 'success');
     document.activeElement && document.activeElement.blur();
-    renderContactPage();
+    closeDynamicModal();
+    openSupportLinks();
 }
 
 // ================= CUSTOMER DASHBOARD =================
@@ -5420,7 +5462,7 @@ function renderCustomerDashboard() {
 // Payment state shown to the customer: Pending until the admin approves it, then Approved (or Rejected).
 function renderCustomerPaymentLine(o) {
     let st = '', method = '';
-    if (o.type === 'Insurance') {
+    if (o.type === 'Warranty') {
         st = o.status === 'Approved' ? 'approved' : o.status === 'Rejected' ? 'rejected' : 'pending'; method = o.gateway;
     } else if (o.type === 'Tech Fix Service') {
         const t = getLinkedTaskForOrder(o.id);
@@ -5650,10 +5692,21 @@ function buildTaskRow(task, technicianUsers, canManageTasks) {
         </select>`;
     const techWarn = isLate ? 'border-red-500 text-red-600 font-bold' : needsAssignment ? 'border-yellow-400 text-yellow-600 font-bold' : '';
     const roleLabel = (icon, text) => `<span class="block text-center text-[9px] font-extrabold uppercase tracking-wide text-slate-400 mb-0.5"><i class="fa-solid ${icon} me-1"></i>${text}</span>`;
-    const assignedCell = (canManageTasks && task.status !== 'Done') ? `
+    const assignedCell = (canManageTasks && task.status !== 'Done') ? task.arabiDisposition ? `
+        <div class="space-y-2 text-xs font-bold text-indigo-600 dark:text-indigo-300">
+            <p>${dispositionLabel(task)}</p>
+            <button type="button" class="queue-return" onclick="setArabiDisposition('${task.id}','')">
+                <i class="fa-solid fa-rotate-left"></i> ${L('Return to Unassigned','إعادة إلى غير المسندة')}
+            </button>
+        </div>` : `
         <div class="space-y-2 min-w-[190px]">
             <div>${roleLabel('fa-screwdriver-wrench', L('Technician', 'الفني'))}${assignSelect('technician', techOptions, task.assignedTo, L('Assign Technician', 'تعيين فني'), techWarn)}</div>
             ${(task.assignedTo || task.assistantTo) ? `<div>${roleLabel('fa-user-group', L('Assistant', 'المساعد'))}${assignSelect('assistant', assistantOptions, task.assistantTo, L('Assign Assistant', 'تعيين مساعد'), '')}</div>` : ''}
+            <div class="arabi-actions">${ARABI_DISPOSITIONS.map(d => `
+                <button type="button" onclick="setArabiDisposition('${task.id}','${d.key}')">
+                    <i class="fa-solid ${d.icon} ${d.color}"></i> ${L(d.en,d.ar)}
+                </button>`).join('')}
+            </div>
         </div>
     ` : `<span class="font-bold">${formatTaskAssignees(task) || '—'}</span>`;
     const linkedOrder = task.orderId ? state.orders.find(o => o.id === task.orderId) : null;
@@ -5750,7 +5803,8 @@ function buildTaskRow(task, technicianUsers, canManageTasks) {
         <td class="p-4 max-w-[340px] text-center" data-label="${L('Customer','العميل')}">
             <div class="flex flex-col items-center gap-2">
                 <div class="flex items-center justify-center gap-2 flex-wrap">${sourceChip}</div>
-                <div class="text-center">${nameBlock}</div>
+                <div class="text-center">${canManageTasks && (task.folderId || linkedOrder) ? `<button type="button" class="font-bold text-sky-600 hover:underline" onclick="${task.folderId ? 'openCustomerFolder' : 'openOrderDetailsModal'}('${task.folderId || task.orderId}')">${escapeHtml(task.customerName || linkedOrder?.customerName || linkedOrder?.username || L('Customer details','بيانات العميل'))}</button>
+            ${task.phone ? `<a class="block text-xs" dir="ltr" href="tel:+${toInternationalDigits(task.phone)}">${escapeHtml(task.phone)}</a>` : ''}` : nameBlock}</div>
                 ${addressCard}
                 <div class="flex items-center justify-center gap-2 flex-wrap">${areaControl}${folderLink}</div>
             </div>
@@ -5795,13 +5849,18 @@ function getJobChainTasks(order, task) {
 
 // Technician notes (text + photos) of the whole job, for the report
 function renderJobTechNotes(order, task) {
-    return getJobChainTasks(order, task).filter(techNoteHasContent).map(t => renderTechNoteView(t)).join('');
+    if (order && ['arabi','sheet'].includes(order.source)) task = state.tasks.find(t => t.id === order.id) || task;
+    return getJobChainTasks(order,task).map(t => {
+        const photos = t.status === 'Done' ? renderRepairPhotosIcon(t,true) : '';
+        return photos || techNoteHasContent(t)
+            ? `<div class="job-images">${photos}${renderTechNoteView(t)}</div>` : '';
+    }).join('');
 }
 
 // Full details of one order: timeline on one side, info on the other
 function buildOrderHistoryHtml(order) {
     const task = getLinkedTaskForOrder(order.id);
-    if (order.source === 'arabi') return buildArabiHistoryHtml(order, task);
+    if (['arabi','sheet'].includes(order.source)) return buildArabiHistoryHtml(order, task);
     const tech = task && task.assignedTo ? state.users.find(u => u.username === task.assignedTo) : null;
 
     const events = [];
@@ -5835,8 +5894,8 @@ function buildOrderHistoryHtml(order) {
             </div>
             <div class="space-y-1.5">
                 <p class="text-[10px] font-extrabold uppercase text-slate-400 tracking-wider mb-2">${L('Details', 'التفاصيل')}</p>
-                ${info(L('Payment:', 'الدفع:'), escapeHtml(order.gateway || 'N/A'))}
-                ${info(L('Amount:', 'المبلغ:'), order.amount > 0 ? `${order.amount.toLocaleString()} ${t('egp_symbol', 'EGP')}` : L('On-Site Quote', 'فحص ميداني'))}
+                ${canAcceptPayments() ? `${info(L('Payment:', 'الدفع:'), escapeHtml(order.gateway || 'N/A'))}` : ''}
+                ${canAcceptPayments() ? `${info(L('Amount:', 'المبلغ:'), order.amount > 0 ? `${order.amount.toLocaleString()} ${t('egp_symbol', 'EGP')}` : L('On-Site Quote', 'فحص ميداني'))}` : ''}
                 ${info(L('Location:', 'الموقع:'), escapeHtml(getLocationLabel(order.location) || ''))}
                 ${info(L('Address:', 'العنوان:'), escapeHtml(order.customerAddress || ''))}
                 ${info(L('Specs:', 'المواصفات:'), escapeHtml(order.specs || ''))}
@@ -5851,7 +5910,7 @@ function buildOrderHistoryHtml(order) {
 function buildArabiHistoryHtml(order, task) {
     const d = (label, value) => `<div class="min-w-0"><span class="block text-[10px] uppercase font-bold text-slate-400">${escapeHtml(label)}</span><span class="text-xs font-semibold break-words">${escapeHtml(value || '—')}</span></div>`;
     const current = task && getArabiCurrentTask(task);
-    const assigned = current && current.assignedTo ? ((state.users.find(u => u.username === current.assignedTo) || {}).name || current.assignedTo) : (task && task.importedTechnicianAssigned) || '';
+        const assigned = current?.arabiDisposition ? dispositionLabel(current) : current && current.assignedTo ? ((state.users.find(u => u.username === current.assignedTo) || {}).name || current.assignedTo) : originalTechnician(task,current);
     return `<div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4 p-3 rounded-xl bg-slate-50 dark:bg-slate-800/40">
         ${d(L('Order ID','رقم الطلب'), order.arabiOrderId || order.id)}
         ${d(L('Customer name','اسم العميل'), order.customerName)}
@@ -5871,8 +5930,7 @@ function buildArabiHistoryHtml(order, task) {
         ${current && current.assignedTo && current.assignedBy ? d(L('Assigned by','أسندها'), assignerText(current.assignedBy)) : ''}
         ${current && current.assistantTo ? d(L('Assistant','المساعد'), ((state.users.find(u => u.username === current.assistantTo) || {}).name || current.assistantTo) + (current.assistantBy ? ` — ${L('assigned by','أسندها')} ${assignerText(current.assistantBy)}` : '')) : ''}
         <div class="sm:col-span-2 lg:col-span-3 flex gap-3 items-center flex-wrap">
-            ${current ? renderTaskStatusBadge(current.status) : ''}
-            ${current && current.status === 'Done' ? renderRepairPhotosIcon(current, true) : ''}
+            ${current ? renderTaskStatusBadge(dispositionLabel(current) || current.status) : ''}
             ${current && current.completedAt ? `<span class="text-[11px] text-slate-400">${escapeHtml(formatDateTime(current.completedAt))}</span>` : ''}
         </div>
         ${(() => { const notes = renderJobTechNotes(order, task); return notes ? `<div class="sm:col-span-2 lg:col-span-3">${notes}</div>` : ''; })()}
@@ -5887,19 +5945,19 @@ function buildCustomerFolderHtml(key, list, isHeadAdmin) {
     const phone = (cust && (cust.contactPhone || cust.whatsapp)) || first.customerContactPhone || first.customerWhatsApp || '';
     const open = expandedOrderFolders.has(key);
 
-    const orderCards = list.map(o => o.source === 'arabi' ? `
+    const orderCards = list.map(o => ['arabi','sheet'].includes(o.source) ? `
         <div class="rounded-xl bg-white dark:bg-slate-900 border border-purple-200 dark:border-purple-900/50">
             <div class="flex flex-wrap items-center gap-x-4 gap-y-2 px-4 py-3">
                 <button type="button" onclick="toggleOrderHistory('${o.id}')" class="w-7 h-7 shrink-0 rounded-lg text-slate-400 hover:text-sky-500" title="${L('Show details','عرض التفاصيل')}">
                     <i class="fa-solid fa-chevron-down text-xs ${expandedOrderRows.has(o.id) ? 'rotate-180' : ''}"></i>
                 </button>
-                <span class="text-[10px] px-2 py-1 bg-purple-100 dark:bg-purple-950 text-purple-700 dark:text-purple-300 rounded-full font-extrabold">${L('ARABI Customer','عميل عربي')}</span>
+                <span class="text-[10px] px-2 py-1 bg-purple-100 dark:bg-purple-950 text-purple-700 dark:text-purple-300 rounded-full font-extrabold">${o.source === 'sheet' ? L('Customer sheet','ملف العملاء') : L('ARABI Customer','عميل عربي')}</span>
                 <span class="font-mono text-xs text-slate-400">${escapeHtml(o.date)}</span>
                 <span class="font-bold text-sky-500 text-xs">${escapeHtml(o.arabiOrderId || acId(o.id))}</span>
                 <span class="min-w-0 flex-1 basis-48 font-bold text-xs text-slate-800 dark:text-slate-100">${escapeHtml(o.itemTitle)}</span>
                 ${renderOrderTaskBadge(o.id)}
                 <button type="button" onclick="openArabiRequestDetailsModal('${o.id}')" class="inline-flex items-center gap-1 px-3 py-1.5 bg-sky-500 hover:bg-sky-600 text-white font-bold rounded-lg text-[11px]"><i class="fa-solid fa-eye"></i> ${L('Details','التفاصيل')}</button>
-                ${isHeadAdmin ? `<button type="button" onclick="deleteArabiRow('${o.id}')" class="px-2 py-1.5 text-red-500 hover:bg-red-50 dark:hover:bg-slate-800 rounded-lg" title="${L('Delete row','حذف الصف')}"><i class="fa-solid fa-trash-can"></i></button>` : ''}
+                ${o.source === 'arabi' && canManageSheet(state.tasks.find(t => t.id === o.id)) ? `<button type="button" onclick="deleteArabiRow('${o.id}')" class="px-2 py-1.5 text-red-500 hover:bg-red-50 dark:hover:bg-slate-800 rounded-lg" title="${L('Delete row','حذف الصف')}"><i class="fa-solid fa-trash-can"></i></button>` : ''}
             </div>
             ${expandedOrderRows.has(o.id) ? `<div class="p-4 border-t border-slate-200 dark:border-slate-700">${buildOrderHistoryHtml(o)}</div>` : ''}
         </div>` : `
@@ -5939,14 +5997,14 @@ function buildCustomerFolderHtml(key, list, isHeadAdmin) {
                 class="flex flex-wrap items-center gap-x-4 gap-y-1 px-4 py-3 cursor-pointer hover:bg-sky-50 dark:hover:bg-slate-800 transition select-none">
                 <i class="fa-solid ${open ? 'fa-folder-open' : 'fa-folder'} text-amber-400 text-lg"></i>
                 <span class="font-extrabold text-sm text-slate-800 dark:text-slate-100">${escapeHtml(name)}</span>
-                ${first.source === 'arabi' ? `<span class="text-[10px] text-purple-600 font-extrabold">${L('ARABI Customer','عميل عربي')}</span>` : `<span class="text-xs text-sky-500 font-bold">@${escapeHtml(first.username)}</span>`}
+                ${first.source === 'sheet' ? L('Customer sheet','ملف العملاء') : first.source === 'arabi' ? `<span class="text-[10px] text-purple-600 font-extrabold">${L('ARABI Customer','عميل عربي')}</span>` : `<span class="text-xs text-sky-500 font-bold">@${escapeHtml(first.username)}</span>`}
                 ${phone ? `<span class="text-xs text-slate-500 font-mono"><i class="fa-solid fa-phone me-1 text-[10px]"></i>${escapeHtml(phone)}</span>` : ''}
                 <span class="ms-auto inline-flex items-center gap-3">
                     <span class="text-[11px] font-bold px-2.5 py-1 rounded-full bg-sky-100 dark:bg-sky-950 text-sky-700 dark:text-sky-400">${list.length} ${list.length === 1 ? L('order', 'طلب') : L('orders', 'طلبات')}</span>
                     <i class="fa-solid fa-chevron-down text-xs text-slate-400 transition-transform ${open ? 'rotate-180' : ''}"></i>
                 </span>
             </div>
-            ${open ? `<div class="px-3 pb-3 pt-1 space-y-2">${orderCards}</div>` : ''}
+            ${open ? `<div class="px-3 pb-3 pt-1 space-y-2">${customerDetails({name,phone,address:first.customerAddress,areaCode:first.areaCode,createdAt:first.createdAt},cust)}${orderCards}</div>` : ''}
         </div>`;
 }
 
@@ -5969,7 +6027,7 @@ window.dashboardNavigate = dashboardNavigate;
 function renderDashboardChrome(canManageTasks, isTechnician, isHeadAdmin) {
     const mine = canManageTasks ? state.tasks : state.tasks.filter(t => state.currentUser && isTaskAssignedTo(t, state.currentUser.username));
     const today = getLocalDateString();
-    const open = mine.filter(t => t.status !== 'Done');
+    const open = mine.filter(t => regularOpen(t));
     const stat = (icon, n, label, page, counter, tone) => `
         <button type="button" onclick="dashboardNavigate('${page}'${counter ? ",'" + counter + "'" : ''})"
             title="${label}" aria-label="${label}" class="dash-hero-chip text-start w-full cursor-pointer ${tone ? 'is-' + tone : ''}">
@@ -6098,18 +6156,18 @@ function revenueCalendarEntries() {
         if (!amount) return;
         const raw = String(at || '');
         const parsed = new Date(raw);
-        const day = /^\d{4}-\d{2}-\d{2}$/.test(raw) ? raw : Number.isFinite(parsed.getTime()) ? getLocalDateString(parsed) : '';
+        const day = /^\d{4}-\d{2}-\d{2}$/.test(raw) ? raw : Number.isFinite(parsed.getTime()) ? cairoDay(parsed) : '';
         entries.push({ amount, day });
     };
     state.orders.forEach(o => {
-        if (o.type === 'Insurance') { if (o.status === 'Approved') add(o.amount, o.approvedAt || o.date); }
+        if (o.type === 'Warranty') { if (o.status === 'Approved') add(o.amount, o.approvedAt || o.date); }
         else if (o.paymentStatus === 'approved') add(o.amount, o.paymentDecidedAt || o.date);
     });
     const repairOrders = new Set(state.orders.filter(o => o.type === 'Tech Fix Service').map(o => o.id));
     state.tasks.forEach(t => {
         if (repairOrders.has(t.orderId) || t.source === 'arabi' || t.source === 'sheet') add(getApprovedRepairAmount(t), t.paymentDecidedAt || t.completedDate);
     });
-    getManualInsurancePayments().forEach(p => add(p.amount, p.paidAt));
+    getManualWarrantyPayments().forEach(p => add(p.amount, p.paidAt));
     return entries;
 }
 function selectRevenueCalendarDay(day) {
@@ -6127,7 +6185,7 @@ function renderRevenueCalendar() {
     if (!box) return;
     if (!state.currentUser || !isTopAdmin(state.currentUser.role)) { box.innerHTML = ''; box.classList.add('hidden'); return; }
     box.classList.remove('hidden');
-    revenueCalendarSelected = revenueCalendarSelected || getLocalDateString();
+    revenueCalendarSelected = revenueCalendarSelected || cairoDay();
     const selected = new Date(revenueCalendarSelected + 'T12:00:00');
     const year = selected.getFullYear(), month = selected.getMonth();
     const first = new Date(year, month, 1, 12), last = new Date(year, month + 1, 0, 12);
@@ -6158,6 +6216,23 @@ function renderRevenueCalendar() {
     <div class="rev-stats">${tile('daily','fa-calendar-day',L('Selected day','اليوم المحدد'),totals.get(revenueCalendarSelected)||0,dateLabel(selected))}${tile('weekly','fa-calendar-week',L('Selected week','الأسبوع المحدد'),sum(start,end),dateLabel(weekStart)+' – '+dateLabel(weekEnd))}${tile('monthly','fa-chart-simple',L('Monthly revenue','إيرادات الشهر'),sum(getLocalDateString(first),getLocalDateString(last)),monthLabel)}</div>
     <div class="rev-panel"><div class="rev-month-bar"><button type="button" class="revenue-nav" onclick="shiftRevenueCalendarMonth(-1)" aria-label="${L('Previous month','الشهر السابق')}"><i class="fa-solid fa-chevron-${rtl?'right':'left'}"></i></button><strong class="rev-month"><i class="fa-solid fa-calendar"></i> ${monthLabel}</strong><button type="button" class="revenue-nav" onclick="shiftRevenueCalendarMonth(1)" aria-label="${L('Next month','الشهر التالي')}"><i class="fa-solid fa-chevron-${rtl?'left':'right'}"></i></button></div>
     <div class="rev-scroll"><div class="revenue-grid">${weekdays.map(d=>`<div class="rev-weekday">${d}</div>`).join('')}${cells}</div></div><div class="rev-legend"><b>${L('Legend','دليل الألوان')}</b><span><i class="rev-key earned"></i>${L('Revenue received','يوجد إيراد')}</span><span><i class="rev-key zero"></i>${L('No revenue','لا يوجد إيراد')}</span><span><i class="rev-key selected"></i>${L('Selected day','اليوم المحدد')}</span></div></div>${undated?`<p class="text-xs text-amber-600">${L('Undated approved receipts excluded from calendar','مدفوعات معتمدة بلا تاريخ مستبعدة من التقويم')}: ${money(undated)}</p>`:''}`;
+}
+
+function cairoDay(date = new Date()) {
+    return date.toLocaleDateString('en-CA',{timeZone:'Africa/Cairo',year:'numeric',month:'2-digit',day:'2-digit'});
+}
+
+let collectionDay = '';
+function dailyCollectionCard() {
+    const day = collectionDay || cairoDay();
+    const totals = cloudParse(appStorage.getItem('ca_daily_collections')) || {};
+    return `<div class="dash-card dash-accent-emerald p-5 space-y-2">
+        <label class="block text-sm font-bold">${L('Total collected per day','إجمالي التحصيل اليومي')}
+            <input type="date" class="block mt-2 p-2 rounded-lg bg-slate-100 dark:bg-slate-800" value="${day}" max="${cairoDay()}"
+                onchange="collectionDay=this.value;renderAdminDashboard()">
+        </label>
+        <strong class="block text-2xl text-emerald-600">${Number(totals[day] || 0).toLocaleString()} ${t('egp_symbol','EGP')}</strong>
+    </div>`;
 }
 
 function renderAdminDashboard() {
@@ -6236,7 +6311,7 @@ function renderAdminDashboard() {
         if (canManageTasks) {
             topCounters.classList.remove('hidden');
             // Open tasks only — matches what the Task Board below is actually counting.
-            const totalTasksCount = state.tasks.filter(t => t.status !== 'Done').length;
+            const totalTasksCount = state.tasks.filter(t => regularOpen(t)).length;
             const negativeRatingsCount = state.orders.filter(o =>
                 o.customerFeedback && typeof o.customerFeedback.rating === 'number' && o.customerFeedback.rating <= 2
             ).length;
@@ -6255,13 +6330,7 @@ function renderAdminDashboard() {
                         <h3 class="text-2xl font-extrabold text-red-500 mt-0.5">${negativeRatingsCount}</h3>
                     </div>
                 </button>
-                ${isHR ? `<button type="button" onclick="dashboardNavigate('payments')" title="${L('Open Payments', 'فتح المدفوعات')}" class="dash-card dash-accent-emerald p-6 flex items-center gap-4 text-start w-full cursor-pointer dashboard-kpi-link">
-                    <div class="dash-icon dash-icon-lg bg-emerald-100 dark:bg-emerald-950 text-emerald-600"><i class="fa-solid fa-hand-holding-dollar"></i></div>
-                    <div><span class="text-xs font-bold text-slate-400 uppercase">${L('Accepted Money by CS', 'المدفوعات المقبولة بواسطة خدمة العملاء')}</span>
-                        <h3 class="text-2xl font-extrabold mt-0.5 text-emerald-600">${getCSAcceptedMoney().toLocaleString()} EGP</h3>
-                        <span class="text-[10px] text-slate-400 font-bold">${L('Open payments / accept new payments', 'عرض المدفوعات / قبول دفعات جديدة')}</span>
-                    </div>
-                </button>` : ''}`;
+                ${isHR ? dailyCollectionCard() : ''}`;
         } else {
             topCounters.classList.add('hidden');
             topCounters.innerHTML = '';
@@ -6413,7 +6482,7 @@ function renderAdminDashboard() {
     const taskTable = document.getElementById('adminTasksTable');
     if (taskTable) {
         // Done tasks leave the board — they live on the customer's row in the Global Orders list.
-        const activeTasks = state.tasks.filter(task => (!canManageTasks || matchesTaskAppliance(task)) && task.status !== 'Done');
+        const activeTasks = state.tasks.filter(task => (!canManageTasks || matchesTaskAppliance(task)) && regularOpen(task));
         const visibleTasks = (canManageTasks ? activeTasks : activeTasks.filter(task => isTaskAssignedTo(task, state.currentUser.username) && getDelayState(task) !== 'delayed')).filter(taskMatches);
         if (visibleTasks.length === 0) {
             taskTable.innerHTML = `<tr><td colspan="4" class="text-center p-6 text-slate-400 font-bold">${canManageTasks && taskSearch.term ? L('No tasks match your search.', 'لا توجد مهام مطابقة للبحث.') : 'No active tasks.'}</td></tr>`;
@@ -6509,8 +6578,7 @@ function syncCustomerLogSources() {
         const f = ensureFolder({ name: t.customerName || '', phone: t.phone || '', address: t.address || '', areaCode: t.areaCode || '' }, 'arabi', 'arabi', t.createdAt);
         if (t.folderId !== f.id) { t.folderId = f.id; tasksChanged = true; }
         f.history = f.history || [];
-        const issueText = normalizeIntakeText(t.fix || t.title);
-        if (!f.history.some(h => h.taskId === t.id || (h.file === 'Arabi Sheet' && normalizeIntakeText(h.issue) === issueText))) {
+        if (!f.history.some(h => h.taskId === t.id)) {
             f.history.push({ id: 'H-' + t.id, type: 'issue', at: t.createdAt || new Date().toISOString(), issue: t.fix || t.title, notes: '', address: t.address || '', rowKey: 'arabi:' + t.id, taskId: t.id, file: 'Arabi Sheet' });
             foldersChanged = true;
         }
@@ -6532,9 +6600,9 @@ function syncCustomerLogSources() {
     });
     const liveNames = new Set((state.users || []).filter(u => u.role === 'customer').map(u => normalizeIntakeText(u.name || u.username)));
     const accountAlive = f => livePhones.has(intakePhoneDigits(f.phone)) || (intakePhoneDigits(f.phone).length < 7 && liveNames.has(normalizeIntakeText(f.name)));
-    for (let i = folders.length - 1; i >= 0; i--) {
+    if (isTopAdmin(state.currentUser?.role)) for (let i = folders.length - 1; i >= 0; i--) {
         const f = folders[i];
-        if (f.source === 'excel' || accountAlive(f)) continue;
+        if (f.warranty || f.history?.length || f.source === 'excel' || accountAlive(f)) continue;
         if (Array.isArray(f.tags) && f.tags.includes('ours')) { f.tags = f.tags.filter(x => x !== 'ours'); foldersChanged = true; }
         if (f.source === 'account') {
             if (Array.isArray(f.tags) && f.tags.includes('arabi')) { f.source = 'arabi'; foldersChanged = true; }
@@ -6755,6 +6823,7 @@ function readSheetMatrix(file) {
 let intakeLastResult = null;
 
 function handleCustomerSheet(input) {
+    const section = cloud.section;
     const file = input.files && input.files[0];
     input.value = '';
     if (!file || !canImportCustomers()) return;
@@ -6763,6 +6832,7 @@ function handleCustomerSheet(input) {
         return;
     }
     readSheetMatrix(file).then(matrix => {
+        if (section !== cloud.section) return;
         intakeLastResult = importCustomerRows(parseIntakeRows(matrix), file.name);
         renderCustomerFolders();
         const r = intakeLastResult;
@@ -6790,6 +6860,7 @@ function importCustomerRows(rows, fileName) {
     const knownOrderIds = new Set(state.orders.map(o => normalizeIntakeText(o.id)));
     state.tasks.filter(t => t.source === 'arabi' && t.arabiOrderId).forEach(t => knownOrderIds.add(normalizeIntakeText(t.arabiOrderId)));
     const now = new Date();
+    const upload = newSheetUpload(fileName);
     const result = { file: fileName, added: 0, repeated: 0, invalid: 0, newCustomers: 0 };
     const newTasks = [];
 
@@ -6801,7 +6872,6 @@ function importCustomerRows(rows, fileName) {
         if (knownRows.has(rowKey) || known.isKnown(asRow) || (r.orderId && knownOrderIds.has(normalizeIntakeText(r.orderId)))) { result.repeated++; return; } // already imported before
         knownRows.add(rowKey);
         known.add(asRow);
-        newLedger.push({ id: 'intake:' + rowKey });
 
         const key = intakeFolderKey(r);
         let folder = state.customerFolders.find(f => f.key === key);
@@ -6821,8 +6891,9 @@ function importCustomerRows(rows, fileName) {
         while (usedIds.has(id)) id = createDateBasedId('TSK');
         usedIds.add(id);
 
+        newLedger.push({id:'intake:' + rowKey,taskId:id});
         newTasks.push({
-            id,
+            id, ...upload,
             title: r.issue,
             description: `Customer ${r.name || 'N/A'} — Address: ${r.address || 'N/A'}.${r.notes ? ' Call center notes: ' + r.notes : ''}`,
             assignedTo: '',
@@ -6884,6 +6955,7 @@ function toggleCustomerFolder(id) {
 // From a task row: jump to that customer's folder
 function openCustomerFolder(id) {
     expandedCustomerFolders.add(id);
+    folderSourceFilter = 'all';
     const search = document.getElementById('folderSearch');
     if (search) search.value = '';
     navigateTo('customer-log');
@@ -6907,9 +6979,30 @@ function deleteCustomerFolder(id) {
 
 // A registered customer account with the same phone is this folder's profile
 function findProfileForFolder(folder) {
+    const linked = folder.accountId && state.users.find(u => u.role === 'customer' && u.id === folder.accountId);
+    if (linked) return linked;
     const digits = intakePhoneDigits(folder.phone);
     if (digits.length < 7) return null;
     return state.users.find(u => u.role === 'customer' && [u.whatsapp, u.contactPhone].some(p => intakePhoneDigits(p) === digits)) || null;
+}
+
+function customerDetails(folder, profile = findProfileForFolder(folder)) {
+    const order = profile && state.orders.find(o => o.username === profile.username && o.customerAddress);
+    const phone = folder.phone || profile?.contactPhone || profile?.whatsapp;
+    const lines = [
+        [L('Name','الاسم'),folder.name || profile?.name || profile?.username || '—'],
+        [L('Phone','الهاتف'),phone || L('Not provided','غير متوفر'),phone && 'tel:+' + toInternationalDigits(phone)],
+        [L('Additional phone','هاتف إضافي'),profile?.contactPhone !== phone && profile?.contactPhone,
+            'tel:+' + toInternationalDigits(profile?.contactPhone)],
+        ['WhatsApp',profile?.whatsapp,'https://wa.me/' + toInternationalDigits(profile?.whatsapp)],
+        [L('Username','اسم المستخدم'),profile?.username],
+        [L('Address','العنوان'),folder.address || order?.customerAddress],
+        [L('Area code','كود المنطقة'),folder.areaCode || order?.areaCode],
+        [L('Customer since','عميل منذ'),formatDateTime(profile?.joinedDate || folder.createdAt)]
+    ];
+    return `<dl class="customer-details">${lines.filter(([,v]) => v).map(([label,value,href]) =>
+        `<div><dt>${label}</dt><dd dir="auto">${href ? `<a dir="ltr" href="${href}">${escapeHtml(value)}</a>` : escapeHtml(value)}</dd></div>`
+    ).join('')}</dl>`;
 }
 
 // The history log: what was imported, plus everything that happened to the folder's tasks and orders
@@ -6952,20 +7045,20 @@ function buildFolderEvents(folder, tasks, profile) {
     return events.sort((a, b) => new Date(b.when || 0) - new Date(a.when || 0));
 }
 
-// ================= INSURANCE WIDGET (monthly payment tracking inside each customer folder) =================
-// Stored on the folder:  folder.insurance = { startMonth:'YYYY-MM', amount:100, updatedAt, payments:{ 'YYYY-MM': {...} } }
+// ================= WARRANTY WIDGET (monthly payment tracking inside each customer folder) =================
+// Stored on the folder:  folder.warranty = { startMonth:'YYYY-MM', amount:100, updatedAt, payments:{ 'YYYY-MM': {...} } }
 //  - every payment lives under the month it COVERS (the "paid on" date is stored separately)
-//  - coverage runs INSURANCE_TERM_MONTHS months from the start month (the plan is 2 years)
+//  - coverage runs WARRANTY_TERM_MONTHS months from the start month (the plan is 2 years)
 //  - a month before today that is not paid = "missed"; the current month unpaid = "due"
 //  - unpaid is stored as { paid:false, updatedAt } (not deleted) so cloud merging keeps the newest change
-const INSURANCE_FEE = 100;
-const INSURANCE_TERM_MONTHS = 24;
-const INSURANCE_METHODS = ['InstaPay', 'Vodafone Cash', 'Cash'];
-const insuranceUi = {};          // folderId -> { year, sel, missedOnly }
+const WARRANTY_FEE = 100;
+const WARRANTY_TERM_MONTHS = 24;
+const WARRANTY_METHODS = ['InstaPay', 'Vodafone Cash', 'Cash'];
+const warrantyUi = {};          // folderId -> { year, sel, missedOnly }
 
 function insUi(folderId) {
-    if (!insuranceUi[folderId]) insuranceUi[folderId] = { year: new Date().getFullYear(), sel: null, missedOnly: false };
-    return insuranceUi[folderId];
+    if (!warrantyUi[folderId]) warrantyUi[folderId] = { year: new Date().getFullYear(), sel: null, missedOnly: false };
+    return warrantyUi[folderId];
 }
 const insMonthKey = (date = new Date()) => getLocalDateString(date).slice(0, 7);
 const insIdx = key => { const [y, m] = key.split('-').map(Number); return y * 12 + (m - 1); };
@@ -6979,15 +7072,15 @@ function insMonthName(m) { // m = 0..11
 }
 
 // Everything the widget and the folder header need, or null when the customer has no plan.
-function insuranceInfo(folder) {
-    const ins = folder && folder.insurance;
+function warrantyInfo(folder) {
+    const ins = folder && folder.warranty;
     if (!ins || !/^\d{4}-\d{2}$/.test(ins.startMonth || '')) return null;
     const payments = ins.payments || {};
     const isPaid = k => !!(payments[k] && payments[k].paid);
     const start = insIdx(ins.startMonth);
-    const end = start + INSURANCE_TERM_MONTHS - 1;
+    const end = start + WARRANTY_TERM_MONTHS - 1;
     const nowIdx = insIdx(insMonthKey());
-    const fee = Number(ins.amount) || INSURANCE_FEE;
+    const fee = Number(ins.amount) || WARRANTY_FEE;
     const paidIdx = Object.keys(payments).filter(k => /^\d{4}-\d{2}$/.test(k) && isPaid(k)).map(insIdx).filter(i => i >= start && i <= end);
     const lastShown = Math.min(end, Math.max(nowIdx, ...paidIdx));
     const months = [];
@@ -7008,7 +7101,7 @@ function insuranceInfo(folder) {
 }
 
 function insNeedsPayment(folder) {
-    const i = insuranceInfo(folder);
+    const i = warrantyInfo(folder);
     return !!i && (i.missed.length > 0 || (i.currentCovered && !i.currentPaid));
 }
 
@@ -7022,22 +7115,23 @@ function insCellState(info, key) {
 }
 
 // Small chip for the folder header, so unpaid customers are visible without opening the folder.
-function insuranceChipHtml(folder) {
-    const info = insuranceInfo(folder);
+function warrantyChipHtml(folder) {
+    if (!canAcceptPayments()) return folder.coverageStart ? L('Warranty plan','خطة ضمان') : '';
+    const info = warrantyInfo(folder);
     if (!info || info.notStarted) return '';
     let cls, icon, text;
     if (info.missed.length) {
         cls = 'bg-red-100 text-red-700 dark:bg-red-950 dark:text-red-400'; icon = 'fa-triangle-exclamation';
-        text = `${L('Insurance', 'التأمين')}: ${info.missed.length} ${L('missed', 'متأخر')}`;
+        text = `${L('Warranty', 'الضمان')}: ${info.missed.length} ${L('missed', 'متأخر')}`;
     } else if (info.currentCovered && !info.currentPaid) {
         cls = 'bg-amber-100 text-amber-700 dark:bg-amber-950 dark:text-amber-400'; icon = 'fa-clock';
-        text = `${L('Insurance', 'التأمين')}: ${L('unpaid', 'غير مدفوع')}`;
+        text = `${L('Warranty', 'الضمان')}: ${L('unpaid', 'غير مدفوع')}`;
     } else if (info.currentCovered) {
         cls = 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-400'; icon = 'fa-shield-heart';
-        text = `${L('Insurance', 'التأمين')}: ${L('paid', 'مدفوع')}`;
+        text = `${L('Warranty', 'الضمان')}: ${L('paid', 'مدفوع')}`;
     } else {
         cls = 'bg-slate-200 text-slate-600 dark:bg-slate-700 dark:text-slate-300'; icon = 'fa-shield-halved';
-        text = `${L('Insurance', 'التأمين')}: ${L('ended', 'انتهى')}`;
+        text = `${L('Warranty', 'الضمان')}: ${L('ended', 'انتهى')}`;
     }
     return `<span class="text-[11px] font-bold px-2.5 py-1 rounded-full ${cls}"><i class="fa-solid ${icon} me-1"></i>${text}</span>`;
 }
@@ -7045,11 +7139,11 @@ function insuranceChipHtml(folder) {
 // ---- Actions ----
 // Always works on the latest saved folders (another device may have just changed them).
 function insMutate(folderId, fn) {
-    if (!canImportCustomers()) return false;
+    if (!canAcceptPayments()) return false;
     state.customerFolders = loadCustomerFolders();
     const f = state.customerFolders.find(x => x.id === folderId);
     if (!f || fn(f) === false) return false;
-    if (f.insurance) f.insurance.updatedAt = new Date().toISOString();
+    if (f.warranty) f.warranty.updatedAt = new Date().toISOString();
     try { saveState(); } catch (e) { showToast(L('Could not save. Browser storage may be full.', 'تعذر الحفظ. قد تكون مساحة المتصفح ممتلئة.'), 'error'); return false; }
     return true;
 }
@@ -7076,31 +7170,31 @@ function insStartPlan(folderId) {
     if (!/^\d{4}-\d{2}$/.test(month)) { showToast(L('Choose a start month.', 'اختر شهر البداية.'), 'error'); return; }
     let blocked = false;
     const ok = insMutate(folderId, f => {
-        const old = f.insurance || {};
+        const old = f.warranty || {};
         const early = Object.keys(old.payments || {}).some(k => old.payments[k].paid && insIdx(k) < insIdx(month));
         if (early) { blocked = true; return false; }
-        f.insurance = { startMonth: month, amount: old.amount || INSURANCE_FEE, payments: old.payments || {} };
+        f.warranty = { startMonth: month, amount: old.amount || WARRANTY_FEE, payments: old.payments || {} };
     });
     if (blocked) { showToast(L('There are payments recorded before that month. Mark them unpaid first, or pick an earlier month.', 'توجد مدفوعات مسجلة قبل هذا الشهر. سجلها كغير مدفوعة أولاً أو اختر شهراً أبكر.'), 'error', 6000); return; }
-    if (ok) { insUi(folderId).year = Number(month.slice(0, 4)); showToast(L('Insurance plan saved.', 'تم حفظ خطة التأمين.'), 'success'); insRerender(); }
+    if (ok) { insUi(folderId).year = Number(month.slice(0, 4)); showToast(L('Warranty plan saved.', 'تم حفظ خطة الضمان.'), 'success'); insRerender(); }
 }
 function insSavePayment(folderId, paid) {
     const ui = insUi(folderId);
     const key = ui.sel;
     if (!key) return;
     const date = (document.getElementById('ins-date-' + folderId) || {}).value || '';
-    const method = (document.getElementById('ins-method-' + folderId) || {}).value || INSURANCE_METHODS[0];
+    const method = (document.getElementById('ins-method-' + folderId) || {}).value || WARRANTY_METHODS[0];
     const ref = ((document.getElementById('ins-ref-' + folderId) || {}).value || '').trim();
     if (paid && !/^\d{4}-\d{2}-\d{2}$/.test(date)) { showToast(L('Choose the date the payment was made.', 'اختر تاريخ السداد.'), 'error'); return; }
     const nowIso = new Date().toISOString();
     const by = state.currentUser ? state.currentUser.username : '';
     const ok = insMutate(folderId, f => {
-        const info = insuranceInfo(f);
+        const info = warrantyInfo(f);
         if (!info) return false;
         const idx = insIdx(key);
         if (idx < info.start || idx > info.end) return false;
-        f.insurance.payments = f.insurance.payments || {};
-        f.insurance.payments[key] = paid
+        f.warranty.payments = f.warranty.payments || {};
+        f.warranty.payments[key] = paid
             ? { paid: true, amount: info.fee, paidAt: date, method, ref, by, updatedAt: nowIso }
             : { paid: false, by, updatedAt: nowIso };
     });
@@ -7112,33 +7206,34 @@ function insSavePayment(folderId, paid) {
     }
 }
 function insRemovePlan(folderId) {
-    if (!confirm(L('Remove this customer\'s insurance plan and its payment history?', 'إزالة خطة التأمين لهذا العميل وسجل مدفوعاتها؟'))) return;
+    if (!confirm(L('Remove this customer\'s warranty plan and its payment history?', 'إزالة خطة الضمان لهذا العميل وسجل مدفوعاتها؟'))) return;
     const nowIso = new Date().toISOString();
     const ok = insMutate(folderId, f => {
         // keep "unpaid" markers instead of deleting, so another device cannot bring the old payments back
         const payments = {};
-        Object.keys((f.insurance && f.insurance.payments) || {}).forEach(k => { payments[k] = { paid: false, updatedAt: nowIso }; });
-        f.insurance = { startMonth: '', amount: INSURANCE_FEE, payments };
+        Object.keys((f.warranty && f.warranty.payments) || {}).forEach(k => { payments[k] = { paid: false, updatedAt: nowIso }; });
+        f.warranty = { startMonth: '', amount: WARRANTY_FEE, payments };
     });
     if (ok) { insUi(folderId).sel = null; insRerender(); }
 }
 
 
-// ---- The Insurance page (top-bar widget) ----
+// ---- The Warranty page (top-bar widget) ----
 const insPage = { q: '', filter: 'all', selId: null, lang: null, kpiSig: '', animate: true };
 const insLocale = () => (state.currentLang === 'ar' ? 'ar-EG' : 'en-GB');
 const insMoney = n => `${Number(n).toLocaleString()} EGP`;
 const INS_INPUT = 'bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2.5 text-xs focus:outline-none focus:ring-2 focus:ring-sky-500';
 
 function insStatusOf(f) {
-    const i = insuranceInfo(f);
+    const i = warrantyInfo(f);
     if (!i) return 'none';
     if (i.missed.length) return 'missed';
     if (i.currentCovered) return i.currentPaid ? 'paid' : 'unpaid';
     return 'idle';
 }
 function insStatusPill(f) {
-    const i = insuranceInfo(f);
+    if (!canAcceptPayments()) return f.coverageStart ? L('Warranty plan','خطة ضمان') : '';
+    const i = warrantyInfo(f);
     const s = insStatusOf(f);
     const map = {
         missed: ['ins-pill-red', 'fa-triangle-exclamation', `${i ? i.missed.length : 0} ${L('missed', 'متأخر')}`],
@@ -7172,8 +7267,8 @@ function insCountUp(root, animate) {
     });
 }
 
-function renderInsurancePage() {
-    const body = document.getElementById('insurancePageBody');
+function renderWarrantyPage() {
+    const body = document.getElementById('warrantyPageBody');
     if (!body) return;
     if (!canImportCustomers()) { body.innerHTML = ''; return; }
     if (insPage.lang !== state.currentLang || !document.getElementById('insShell')) {
@@ -7188,8 +7283,8 @@ function renderInsurancePage() {
                     <div class="flex items-center gap-4 min-w-0">
                         <span class="ins-shield"><i class="fa-solid fa-shield-heart"></i></span>
                         <div class="min-w-0">
-                            <h1 class="text-2xl sm:text-3xl font-extrabold text-white">${L('Insurance Tracker', 'متابعة التأمين')}</h1>
-                            <p class="text-xs sm:text-sm text-sky-100/90 mt-1">${L('Monthly payments for every customer, at a glance.', 'المدفوعات الشهرية لكل عميل في لمحة.')}</p>
+                            <h1 class="text-2xl sm:text-3xl font-extrabold text-white">${L('Warranty Tracker', 'متابعة الضمان')}</h1>
+                            <p class="text-xs sm:text-sm text-sky-100/90 mt-1">${canAcceptPayments() ? L('Monthly payments for every customer, at a glance.', 'المدفوعات الشهرية لكل عميل في لمحة.') : L('Customer details and warranty coverage','بيانات العملاء وتغطية الضمان')}</p>
                         </div>
                     </div>
                     <span class="self-start sm:self-center text-[11px] font-bold bg-white/15 border border-white/25 text-white px-3.5 py-2 rounded-xl whitespace-nowrap"><i class="fa-regular fa-calendar me-1.5"></i>${escapeHtml(today)}</span>
@@ -7230,9 +7325,10 @@ function insSetFilter(k) { insPage.filter = k; insRenderList(insFolders()); }
 function insRenderKpis(folders) {
     const box = document.getElementById('insKpis');
     if (!box) return;
+    if (!canAcceptPayments()) { box.innerHTML = ''; return; }
     let enrolled = 0, paid = 0, unpaid = 0, missedC = 0, owed = 0;
     folders.forEach(f => {
-        const i = insuranceInfo(f);
+        const i = warrantyInfo(f);
         if (!i) return;
         enrolled++;
         if (i.currentCovered) { if (i.currentPaid) paid++; else unpaid++; }
@@ -7268,8 +7364,9 @@ function insRenderList(folders) {
         missed: i => i && i.missed.length > 0,
         none: i => !i
     };
-    const rows = folders.map(f => ({ f, i: insuranceInfo(f) }));
-    const labels = { all: L('All', 'الكل'), paid: L('Paid', 'مدفوع'), unpaid: L('Unpaid', 'غير مدفوع'), missed: L('Missed', 'متأخر'), none: L('No plan', 'بدون خطة') };
+    const rows = folders.map(f => ({ f, i: warrantyInfo(f) }));
+    const labels = !canAcceptPayments() ? {all:L('All','الكل')} : { all: L('All', 'الكل'), paid: L('Paid', 'مدفوع'), unpaid: L('Unpaid', 'غير مدفوع'), missed: L('Missed', 'متأخر'), none: L('No plan', 'بدون خطة') };
+    if (!canAcceptPayments()) insPage.filter = 'all';
     chips.innerHTML = Object.keys(labels).map(k => {
         const n = rows.filter(r => preds[k](r.i)).length;
         return `<button type="button" onclick="insSetFilter('${k}')" class="ins-chip ${insPage.filter === k ? 'active' : ''}">${labels[k]}<span>${n}</span></button>`;
@@ -7327,15 +7424,15 @@ function insOpenCustomer(id) {
     insPage.animate = true;
     insPage.filter = 'all';
     insPage.q = '';
-    navigateTo('insurance');
+    navigateTo('warranty');
 }
-function buildInsuranceLinkHtml(folder) {
+function buildWarrantyLinkHtml(folder) {
     return `
     <div class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-4 py-3">
-        <span class="flex items-center gap-2 text-xs font-bold"><i class="fa-solid fa-shield-heart text-sky-500"></i>${L('Insurance', 'التأمين')}
-            ${insuranceChipHtml(folder) || `<span class="text-[11px] font-bold text-slate-400">${L('No plan yet', 'لا توجد خطة بعد')}</span>`}</span>
+        <span class="flex items-center gap-2 text-xs font-bold"><i class="fa-solid fa-shield-heart text-sky-500"></i>${L('Warranty', 'الضمان')}
+            ${warrantyChipHtml(folder) || `<span class="text-[11px] font-bold text-slate-400">${L('No plan yet', 'لا توجد خطة بعد')}</span>`}</span>
         <button type="button" onclick="insOpenCustomer('${folder.id}')" class="inline-flex items-center gap-1.5 bg-sky-500 hover:bg-sky-600 text-white font-bold px-3.5 py-2 rounded-xl text-xs transition">
-            <i class="fa-regular fa-calendar-days"></i>${L('Open insurance calendar', 'فتح تقويم التأمين')}
+            <i class="fa-regular fa-calendar-days"></i>${L('Open warranty calendar', 'فتح تقويم الضمان')}
         </button>
     </div>`;
 }
@@ -7347,7 +7444,7 @@ function insRenderDetail(folders) {
     if (ae && box.contains(ae) && /^(INPUT|SELECT|TEXTAREA)$/.test(ae.tagName) && ae.type !== 'checkbox') return; // never wipe what is being typed
     const f = folders.find(x => x.id === insPage.selId);
     if (!f) {
-        box.innerHTML = `<div class="ins-card p-12 text-center space-y-3"><span class="ins-shield mx-auto !bg-sky-100 !text-sky-500 dark:!bg-sky-950"><i class="fa-solid fa-shield-heart"></i></span><p class="text-sm font-bold text-slate-500">${L('Pick a customer to see their insurance calendar.', 'اختر عميلاً لعرض تقويم التأمين الخاص به.')}</p></div>`;
+        box.innerHTML = `<div class="ins-card p-12 text-center space-y-3"><span class="ins-shield mx-auto !bg-sky-100 !text-sky-500 dark:!bg-sky-950"><i class="fa-solid fa-shield-heart"></i></span><p class="text-sm font-bold text-slate-500">${L('Pick a customer to see their warranty calendar.', 'اختر عميلاً لعرض تقويم الضمان الخاص به.')}</p></div>`;
         return;
     }
     const html = insDetailHtml(f);
@@ -7358,32 +7455,27 @@ function insRenderDetail(folders) {
 
 function insDetailHtml(f) {
     const id = f.id;
-    const info = insuranceInfo(f);
+    const info = warrantyInfo(f);
     const ui = insUi(id);
     const anim = insPage.animate;
-    const header = `
-        <div class="ins-card p-5 flex flex-wrap items-center gap-4">
-            <span class="ins-avatar ins-av-${insStatusOf(f)} !w-14 !h-14 !text-xl">${escapeHtml((String(f.name || f.phone || '?').trim()[0] || '?').toUpperCase())}</span>
-            <div class="min-w-0 flex-1">
-                <h2 dir="auto" class="text-lg font-extrabold truncate">${escapeHtml(f.name || f.phone || '—')}</h2>
-                <p class="text-xs text-slate-500 dark:text-slate-400 flex flex-wrap gap-x-4 gap-y-0.5 mt-0.5">
-                    ${f.phone ? `<span dir="ltr" class="font-mono"><i class="fa-solid fa-phone me-1 text-[10px]"></i>${escapeHtml(f.phone)}</span>` : ''}
-                    ${f.address ? `<span dir="auto" class="truncate"><i class="fa-solid fa-location-dot me-1 text-[10px]"></i>${escapeHtml(f.address)}</span>` : ''}
-                    ${f.areaCode ? `<span dir="ltr" class="font-mono"><i class="fa-solid fa-hashtag me-1 text-[10px]"></i>${escapeHtml(f.areaCode)}</span>` : ''}
-                </p>
-            </div>
-            ${info ? `<span class="ins-pill ins-pill-slate !text-[11px]"><i class="fa-regular fa-calendar"></i>${escapeHtml(insLabel(info.ins.startMonth, 'short'))} → ${escapeHtml(insLabel(insKey(info.end), 'short'))}</span>` : ''}
-        </div>`;
+    const header = `<div class="ins-card p-5 space-y-3">
+        <h2 class="font-extrabold text-base">${L('Customer details','بيانات العميل')}</h2>
+        ${customerDetails(f)}
+        ${info ? `<span class="ins-pill ins-pill-slate"><i class="fa-regular fa-calendar"></i>${escapeHtml(insLabel(info.ins.startMonth, 'short'))} → ${escapeHtml(insLabel(insKey(info.end), 'short'))}</span>` : ''}
+    </div>`;
 
+    if (!canAcceptPayments()) return header + (f.coverageStart
+        ? `<p class="ins-card p-4 text-sm">${L('Warranty start','بداية الضمان')} · ${escapeHtml(f.coverageStart)}</p>`
+        : `<p class="ins-card p-4 text-sm">${L('No warranty plan','لا توجد خطة ضمان')}</p>`);
     if (!info) {
         return `<div class="space-y-5">${header}
         <div class="ins-card p-8 text-center space-y-4">
             <span class="ins-shield mx-auto !bg-sky-100 !text-sky-500 dark:!bg-sky-950"><i class="fa-solid fa-shield-heart"></i></span>
             <div>
-                <h3 class="font-extrabold text-base">${L('No insurance plan yet', 'لا توجد خطة تأمين بعد')}</h3>
+                <h3 class="font-extrabold text-base">${L('No warranty plan yet', 'لا توجد خطة ضمان بعد')}</h3>
                 <p class="text-xs text-slate-500 dark:text-slate-400 mt-1 max-w-md mx-auto">${L(
-                    `Pick the month the plan started (${INSURANCE_FEE} EGP / month for ${INSURANCE_TERM_MONTHS} months). Months since then show as missed until you mark them paid.`,
-                    `اختر الشهر الذي بدأت فيه الخطة (${INSURANCE_FEE} جنيه شهرياً لمدة ${INSURANCE_TERM_MONTHS} شهراً). الأشهر منذ ذلك التاريخ تظهر كمتأخرة حتى تسجل سدادها.`)}</p>
+                    `Pick the month the plan started (${WARRANTY_FEE} EGP / month for ${WARRANTY_TERM_MONTHS} months). Months since then show as missed until you mark them paid.`,
+                    `اختر الشهر الذي بدأت فيه الخطة (${WARRANTY_FEE} جنيه شهرياً لمدة ${WARRANTY_TERM_MONTHS} شهراً). الأشهر منذ ذلك التاريخ تظهر كمتأخرة حتى تسجل سدادها.`)}</p>
             </div>
             <div class="flex flex-wrap items-end justify-center gap-3">
                 <label class="text-[11px] font-bold text-slate-500 text-start">${L('Start month', 'شهر البداية')}
@@ -7462,7 +7554,7 @@ function insDetailHtml(f) {
         </button>`;
     }).join('');
 
-    const segs = Array.from({ length: INSURANCE_TERM_MONTHS }, (_, k) => {
+    const segs = Array.from({ length: WARRANTY_TERM_MONTHS }, (_, k) => {
         const key = insKey(info.start + k);
         const st = insCellState(info, key);
         return `<button type="button" onclick="insSelectMonth('${id}','${key}')" title="${escapeHtml(insLabel(key))} — ${escapeHtml(stMeta[st][1])}" aria-label="${escapeHtml(insLabel(key))} — ${escapeHtml(stMeta[st][1])}" class="ins-seg ins-s-${st} ${ui.sel === key ? 'selected' : ''}" style="--i:${k}"></button>`;
@@ -7483,7 +7575,7 @@ function insDetailHtml(f) {
             <div class="grid grid-cols-3 sm:grid-cols-4 xl:grid-cols-6 gap-3 ${anim ? 'ins-anim' : ''}">${tiles}</div>
             <div class="flex flex-wrap gap-x-4 gap-y-1.5">${legend}</div>
             <div class="pt-4 border-t border-slate-100 dark:border-slate-800 space-y-2">
-                <p class="text-[10px] font-extrabold uppercase text-slate-400 tracking-wider">${L(`Whole plan · ${INSURANCE_TERM_MONTHS} months`, `الخطة كاملة · ${INSURANCE_TERM_MONTHS} شهراً`)}</p>
+                <p class="text-[10px] font-extrabold uppercase text-slate-400 tracking-wider">${L(`Whole plan · ${WARRANTY_TERM_MONTHS} months`, `الخطة كاملة · ${WARRANTY_TERM_MONTHS} شهراً`)}</p>
                 <div class="ins-seg-row ${anim ? 'ins-anim' : ''}" dir="ltr">${segs}</div>
                 <div class="flex justify-between text-[10px] text-slate-400 font-bold" dir="ltr"><span>${escapeHtml(insLabel(info.ins.startMonth, 'short'))}</span><span>${escapeHtml(insLabel(insKey(info.end), 'short'))}</span></div>
             </div>
@@ -7507,7 +7599,7 @@ function insDetailHtml(f) {
                 <label class="text-[11px] font-bold text-slate-500">${L('Paid on', 'تاريخ السداد')}
                     <input type="date" id="ins-date-${id}" value="${escapeHtml((p && p.paidAt) || getLocalDateString())}" class="block w-full mt-1 ${INS_INPUT}"></label>
                 <label class="text-[11px] font-bold text-slate-500">${L('Method', 'طريقة الدفع')}
-                    <select id="ins-method-${id}" class="block w-full mt-1 ${INS_INPUT}">${INSURANCE_METHODS.map(m => `<option value="${m}" ${p && p.method === m ? 'selected' : ''}>${m}</option>`).join('')}</select></label>
+                    <select id="ins-method-${id}" class="block w-full mt-1 ${INS_INPUT}">${WARRANTY_METHODS.map(m => `<option value="${m}" ${p && p.method === m ? 'selected' : ''}>${m}</option>`).join('')}</select></label>
                 <label class="text-[11px] font-bold text-slate-500">${L('Reference / sender phone', 'المرجع / رقم المرسل')}
                     <input type="text" id="ins-ref-${id}" maxlength="60" dir="auto" value="${escapeHtml((p && p.ref) || '')}" class="block w-full mt-1 ${INS_INPUT}"></label>
             </div>
@@ -7600,18 +7692,18 @@ function insPayableMonths(info) {
     return out;
 }
 
-// Fills the "month you are paying for" list in the customer's Insurance modal.
-function populateInsuranceMonths() {
-    const box = document.getElementById('insuranceMonthBox');
-    const sel = document.getElementById('insuranceMonth');
+// Fills the "month you are paying for" list in the customer's Warranty modal.
+function populateWarrantyMonths() {
+    const box = document.getElementById('warrantyMonthBox');
+    const sel = document.getElementById('warrantyMonth');
     if (!box || !sel) return;
     const u = state.currentUser;
     box.classList.toggle('hidden', !u || u.role !== 'customer');
     if (!u || u.role !== 'customer') return;
     let info = null;
-    try { info = insuranceInfo(insFolderForUser(u).f); } catch (e) { /* new customer: current month */ }
-    const pending = getPendingInsuranceOrders().filter(o => String(o.username || '').toLowerCase() === u.username.toLowerCase());
-    const pendingMonths = new Set(pending.map(o => o.insuranceMonth).filter(Boolean));
+    try { info = warrantyInfo(insFolderForUser(u).f); } catch (e) { /* new customer: current month */ }
+    const pending = getPendingWarrantyOrders().filter(o => String(o.username || '').toLowerCase() === u.username.toLowerCase());
+    const pendingMonths = new Set(pending.map(o => o.warrantyMonth).filter(Boolean));
     const months = insPayableMonths(info).filter(k => !pendingMonths.has(k));
     sel.innerHTML = months.length
         ? months.map((k, n) => `<option value="${k}">${escapeHtml(insLabel(k))}${info && insIdx(k) < info.nowIdx ? ' — ' + L('overdue', 'متأخر') : ''}${n === 0 ? '' : ''}</option>`).join('')
@@ -7620,34 +7712,35 @@ function populateInsuranceMonths() {
 
 // Writes the payment into the customer's calendar as PAID (called when the admin approves it). Returns the month recorded, or null.
 function insRecordCustomerPayment(user, monthKey, gateway, ref, approvedBy) {
+    if (!canAcceptPayments()) return false;
     if (!user || user.role !== 'customer') return null;
     const { folders, f } = insFolderForUser(user);
-    const info = insuranceInfo(f);
+    const info = warrantyInfo(f);
     const key = /^\d{4}-\d{2}$/.test(monthKey || '') ? monthKey : insPayableMonths(info)[0];
     if (!key) return null;
     const nowIso = new Date().toISOString();
     if (!info) {
-        f.insurance = { startMonth: insMonthKey(), amount: INSURANCE_FEE, payments: {} }; // first payment starts the plan
+        f.warranty = { startMonth: insMonthKey(), amount: WARRANTY_FEE, payments: {} }; // first payment starts the plan
     } else {
         const idx = insIdx(key);
         if (idx < info.start || idx > info.end) return null;
         const dup = ref && Object.values(info.payments).some(p => p && p.paid && p.ref && p.ref === ref);
         if (dup) return null; // same transaction reference was already recorded
     }
-    const start = insIdx(f.insurance.startMonth);
-    if (insIdx(key) < start) f.insurance.startMonth = key; // paying for an earlier month moves the start back
-    f.insurance.payments = f.insurance.payments || {};
-    f.insurance.payments[key] = { paid: true, amount: Number(f.insurance.amount) || INSURANCE_FEE, paidAt: getLocalDateString(), method: gateway, ref: ref || '', by: user.username, via: 'customer', approvedBy: approvedBy || '', updatedAt: nowIso };
-    f.insurance.updatedAt = nowIso;
+    const start = insIdx(f.warranty.startMonth);
+    if (insIdx(key) < start) f.warranty.startMonth = key; // paying for an earlier month moves the start back
+    f.warranty.payments = f.warranty.payments || {};
+    f.warranty.payments[key] = { paid: true, amount: Number(f.warranty.amount) || WARRANTY_FEE, paidAt: getLocalDateString(), method: gateway, ref: ref || '', by: user.username, via: 'customer', approvedBy: approvedBy || '', updatedAt: nowIso };
+    f.warranty.updatedAt = nowIso;
     state.customerFolders = folders;
     saveState();
     return key;
 }
 
-Object.assign(window, { populateInsuranceMonths, insRecordCustomerPayment, insSelectMonth, insShiftYear, insToggleMissed, insStartPlan, insSavePayment, insRemovePlan, insSelectCustomer, insOpenCustomer, insSetFilter, insSearchInput, insGoToday, renderInsurancePage });
+Object.assign(window, { populateWarrantyMonths, insRecordCustomerPayment, insSelectMonth, insShiftYear, insToggleMissed, insStartPlan, insSavePayment, insRemovePlan, insSelectCustomer, insOpenCustomer, insSetFilter, insSearchInput, insGoToday, renderWarrantyPage });
 
 // ================= ADMIN DASHBOARD SIDE MENU =================
-// The dashboard shows one panel at a time (Tasks / Overview / Insurance approvals), picked from the side menu.
+// The dashboard shows one panel at a time (Tasks / Overview / Warranty approvals), picked from the side menu.
 let dashPanel = (function () { try { return sessionStorage.getItem('ca_dash_panel') || 'tasks'; } catch (e) { return 'tasks'; } })();
 
 function setDashPanel(name) {
@@ -7661,7 +7754,7 @@ function renderDashSide(isHeadAdmin, canManageTasks) {
     const layout = document.getElementById('adminDashLayout');
     if (!side || !layout) return;
     const me = state.currentUser;
-    const openTasks = state.tasks.filter(t => t.status !== 'Done' && (canManageTasks || (me && isTaskAssignedTo(t, me.username) && getDelayState(t) !== 'delayed'))).length;
+    const openTasks = state.tasks.filter(t => regularOpen(t) && (canManageTasks || (me && isTaskAssignedTo(t, me.username) && getDelayState(t) !== 'delayed'))).length;
     const items = [{ key: 'tasks', icon: 'fa-list-check', en: 'Task board', ar: 'لوحة المهام', badge: openTasks }];
     if (isHeadAdmin || canManageTasks) items.push({ key: 'overview', icon: 'fa-chart-line', en: 'Overview', ar: 'نظرة عامة', badge: 0 });
     if (!items.some(i => i.key === dashPanel)) dashPanel = 'tasks';
@@ -7669,7 +7762,7 @@ function renderDashSide(isHeadAdmin, canManageTasks) {
     document.querySelectorAll('[data-dash-panel]').forEach(p => p.classList.toggle('hidden', p.id !== 'dashPanel-' + dashPanel));
     // Only one panel available (e.g. Customer Services without overview): no side menu needed.
     side.classList.toggle('hidden', items.length < 2);
-    
+
     side.innerHTML = items.map(i => {
         const on = i.key === dashPanel;
         return `<button type="button" onclick="setDashPanel('${i.key}')" class="shrink-0 flex items-center gap-3 px-5 py-2.5 rounded-xl border text-sm font-bold transition ${on ? 'bg-sky-600 border-sky-600 text-white shadow-md shadow-sky-500/20' : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 hover:border-sky-300 dark:hover:border-sky-700'}">
@@ -7681,20 +7774,20 @@ function renderDashSide(isHeadAdmin, canManageTasks) {
 }
 window.setDashPanel = setDashPanel;
 
-// ================= INSURANCE APPROVAL (admin) =================
-// A customer's insurance payment is saved as an order with status 'Pending'. It does not touch the
+// ================= WARRANTY APPROVAL (admin) =================
+// A customer's warranty payment is saved as an order with status 'Pending'. It does not touch the
 // customer's calendar or the revenue until an admin (Admin / Executive Director) approves it.
-function getPendingInsuranceOrders() {
-    return state.orders.filter(o => o.type === 'Insurance' && o.status === 'Pending');
+function getPendingWarrantyOrders() {
+    return state.orders.filter(o => o.type === 'Warranty' && o.status === 'Pending');
 }
 
-function approveInsurance(orderId) {
+function approveWarranty(orderId) {
     if (!canAcceptPayments()) {
-        showToast(L('Only the admin or Customer Services can accept insurance payments.', 'يسمح للمسؤول أو خدمة العملاء فقط بقبول مدفوعات التأمين.'), 'error');
+        showToast(L('Only admins can accept warranty payments.', 'يسمح للمسؤولين فقط بقبول مدفوعات الضمان.'), 'error');
         return;
     }
     state.allOrders = JSON.parse(appStorage.getItem('ca_orders')) || state.allOrders;
-    const o = state.orders.find(x => x.id === orderId && x.type === 'Insurance');
+    const o = state.orders.find(x => x.id === orderId && x.type === 'Warranty');
     if (!o || o.status !== 'Pending') { renderAdminDashboard(); return; }
     if (state.currentUser.role === 'hr' && !window.confirm(L(
         `Confirm received / verified ${Number(o.amount || 0).toLocaleString()} EGP from @${o.username}?`,
@@ -7705,14 +7798,14 @@ function approveInsurance(orderId) {
         return;
     }
     let month = null;
-    try { month = insRecordCustomerPayment(customer, o.insuranceMonth, o.gateway, o.transactionRef, state.currentUser.username); }
-    catch (err) { console.warn('[Insurance] could not update the tracker', err); }
+    try { month = insRecordCustomerPayment(customer, o.warrantyMonth, o.gateway, o.transactionRef, state.currentUser.username); }
+    catch (err) { console.warn('[Warranty] could not update the tracker', err); }
     if (!month) {
-        showToast(L("This payment can't be added to the customer's insurance calendar (the month is outside the plan, or the transaction reference was already used). Reject it or check the calendar.", 'لا يمكن إضافة هذه الدفعة إلى تقويم تأمين العميل (الشهر خارج الخطة أو رقم العملية مستخدم من قبل). ارفضها أو راجع التقويم.'), 'error', 7000);
+        showToast(L("This payment can't be added to the customer's warranty calendar (the month is outside the plan, or the transaction reference was already used). Reject it or check the calendar.", 'لا يمكن إضافة هذه الدفعة إلى تقويم ضمان العميل (الشهر خارج الخطة أو رقم العملية مستخدم من قبل). ارفضها أو راجع التقويم.'), 'error', 7000);
         return;
     }
     o.status = 'Approved';
-    o.insurancePaid = 'Paid / Active';
+    o.warrantyPaid = 'Paid / Active';
     o.approvedBy = state.currentUser.username;
     o.approvedAt = new Date().toISOString();
     saveState();
@@ -7721,28 +7814,28 @@ function approveInsurance(orderId) {
     if (getCurrentViewId() === 'payments') renderPaymentsPage();
 }
 
-function rejectInsurance(orderId) {
+function rejectWarranty(orderId) {
     if (!canAcceptPayments()) {
-        showToast(L('Only the admin or Customer Services can reject insurance payments.', 'يسمح للمسؤول أو خدمة العملاء فقط برفض مدفوعات التأمين.'), 'error');
+        showToast(L('Only admins can reject warranty payments.', 'يسمح للمسؤولين فقط برفض مدفوعات الضمان.'), 'error');
         return;
     }
     state.allOrders = JSON.parse(appStorage.getItem('ca_orders')) || state.allOrders;
-    const o = state.orders.find(x => x.id === orderId && x.type === 'Insurance');
+    const o = state.orders.find(x => x.id === orderId && x.type === 'Warranty');
     if (!o || o.status !== 'Pending') { renderAdminDashboard(); return; }
-    if (!window.confirm(L(`Reject this insurance payment from @${o.username}?`, `رفض دفعة التأمين من @${o.username}؟`))) return;
+    if (!window.confirm(L(`Reject this warranty payment from @${o.username}?`, `رفض دفعة الضمان من @${o.username}؟`))) return;
     o.status = 'Rejected';
-    o.insurancePaid = 'Rejected';
+    o.warrantyPaid = 'Rejected';
     o.rejectedBy = state.currentUser.username;
     o.rejectedAt = new Date().toISOString();
     saveState();
-    showToast(L('Insurance payment rejected.', 'تم رفض دفعة التأمين.'), 'info');
+    showToast(L('Warranty payment rejected.', 'تم رفض دفعة الضمان.'), 'info');
     renderAdminDashboard();
     if (getCurrentViewId() === 'payments') renderPaymentsPage();
 }
 
 // ================= RESET DASHBOARD DATA (admin) =================
 // Clears orders / tasks / the revenue counter. Customer accounts, team accounts, Customer Log folders
-// and the insurance calendars are never touched.
+// and the warranty calendars are never touched.
 function renderDataResetSection(isAdmin) {
     const box = document.getElementById('adminDataResetSection');
     if (!box) return;
@@ -7838,18 +7931,18 @@ function executeDataReset() {
     renderAdminDashboard();
 }
 
-Object.assign(window, { getPendingInsuranceOrders, approveInsurance, rejectInsurance, renderDataResetSection, openDataResetModal, closeDataResetModal, executeDataReset });
+Object.assign(window, { getPendingWarrantyOrders, approveWarranty, rejectWarranty, renderDataResetSection, openDataResetModal, closeDataResetModal, executeDataReset });
 
 // ================= PAYMENTS PAGE (admin) =================
-// Every payment that needs an admin's approval, split into Insurance / Fix (money collected on site) / Buy (unit orders).
-// Insurance uses order.status 'Pending'; buy orders and fix jobs use paymentStatus 'pending' | 'approved' | 'rejected'.
+// Every payment that needs an admin's approval, split into Warranty / Fix (money collected on site) / Buy (unit orders).
+// Warranty uses order.status 'Pending'; buy orders and fix jobs use paymentStatus 'pending' | 'approved' | 'rejected'.
 let paymentsFilter = 'today'; // 'today' | 'all'
 let paymentTechPeriod = 'all'; // 'all' (history) | 'today'
 let paymentTechSearch = '';
 let paymentTechAssignee = '';
 
 function paymentAcceptLabel() {
-    return state.currentUser && state.currentUser.role === 'hr' ? L('Accept money', 'استلام المبلغ') : L('Approve', 'موافقة');
+    return L('Approve', 'موافقة');
 }
 
 function payPhoneOf(username) {
@@ -7859,13 +7952,14 @@ function payPhoneOf(username) {
 
 // Full-screen details of one payment: number / reference, method, amount, customer, with Approve / Reject.
 function openPaymentDetails(kind, id) {
+    if (!canAcceptPayments()) return;
     const i = [].concat(...Object.values(getPaymentItems())).find(x => x.kind === kind && String(x.id) === String(id));
     if (!i) return;
     closePaymentDetails();
     const row = (k, v, mono) => `<div class="flex items-start justify-between gap-4 py-2.5 border-b border-slate-100 dark:border-slate-800"><span class="text-sm font-extrabold uppercase text-slate-500 dark:text-slate-300">${k}</span><span class="text-lg font-extrabold text-end break-all ${mono ? 'font-mono' : ''}" dir="auto">${escapeHtml(String(v || '—'))}</span></div>`;
     const stateBadge = i.state === 'approved' ? 'bg-emerald-100 text-emerald-700' : i.state === 'rejected' ? 'bg-red-100 text-red-700' : 'bg-amber-100 text-amber-700';
     const stateTxt = i.state === 'approved' ? L('Approved', 'تمت الموافقة') : i.state === 'rejected' ? L('Rejected', 'مرفوض') : L('Pending', 'بانتظار الموافقة');
-    const kindTxt = { insurance: L('Insurance', 'التأمين'), fix: L('Repair', 'الصيانة'), buy: L('Order', 'طلب شراء') }[i.kind];
+    const kindTxt = { warranty: L('Warranty', 'الضمان'), fix: L('Repair', 'الصيانة'), buy: L('Order', 'طلب شراء') }[i.kind];
     const d = document.createElement('div');
     d.id = 'paymentDetailsModal';
     d.className = 'fixed inset-0 z-[70] bg-slate-900/70 backdrop-blur-sm flex items-center justify-center p-4';
@@ -7905,13 +7999,13 @@ function closePaymentDetails() { const d = document.getElementById('paymentDetai
 function getPaymentItems() {
     const fixTasks = state.tasks.filter(t => t.status === 'Done' && t.orderType === 'Tech Fix Service' && Number(t.amountReceived) > 0 && t.paymentStatus && t.paymentStatus !== 'none');
     const custName = u => { const c = state.users.find(x => String(x.username || '').toLowerCase() === String(u || '').toLowerCase()); return (c && c.name) || u || ''; };
-    const insurance = state.orders.filter(o => o.type === 'Insurance').map(o => ({
-        kind: 'insurance', id: o.id, state: o.status === 'Pending' ? 'pending' : o.status === 'Approved' ? 'approved' : 'rejected',
-        customer: custName(o.username), sub: '@' + (o.username || ''), what: (o.insuranceMonth ? insLabel(o.insuranceMonth) : '') + (o.insuranceUnitRef ? ' · ' + o.insuranceUnitRef : ''),
+    const warranty = state.orders.filter(o => o.type === 'Warranty').map(o => ({
+        kind: 'warranty', id: o.id, state: o.status === 'Pending' ? 'pending' : o.status === 'Approved' ? 'approved' : 'rejected',
+        customer: custName(o.username), sub: '@' + (o.username || ''), what: (o.warrantyMonth ? insLabel(o.warrantyMonth) : '') + (o.warrantyUnitRef ? ' · ' + o.warrantyUnitRef : ''),
         method: o.gateway || '', ref: o.transactionRef || '', amount: Number(o.amount) || 0, date: o.date || '', doneAt: o.approvedAt || o.rejectedAt || '',
-        orderId: o.id, phone: payPhoneOf(o.username), location: o.location || '', title: o.itemTitle || '', acceptedBy: o.paymentDecidedBy || '', acceptedBy: o.approvedBy || ''
+        orderId: o.id, phone: payPhoneOf(o.username), location: o.location || '', title: o.itemTitle || '', acceptedBy: o.approvedBy || o.paymentDecidedBy || ''
     }));
-    const buy = state.orders.filter(o => o.type !== 'Insurance' && o.type !== 'Tech Fix Service' && o.paymentStatus && o.paymentStatus !== 'none').map(o => ({
+    const buy = state.orders.filter(o => o.type !== 'Warranty' && o.type !== 'Tech Fix Service' && o.paymentStatus && o.paymentStatus !== 'none').map(o => ({
         kind: 'buy', id: o.id, state: o.paymentStatus,
         customer: o.customerName || custName(o.username), sub: '@' + (o.username || ''), what: o.itemTitle || '',
         method: String(o.gateway || '').replace(/\s*\(Ref:.*\)\s*$/i, ''), ref: o.transactionRef || ((String(o.gateway || '').match(/\(Ref:\s*(.+?)\)\s*$/i) || [])[1] || ''), amount: Number(o.amount) || 0, date: o.date || '', doneAt: o.paymentDecidedAt || '',
@@ -7928,14 +8022,15 @@ function getPaymentItems() {
             orderId: t.orderId || '', phone: payPhoneOf(o && o.username), location: (o && o.location) || '', title: t.title || '', acceptedBy: t.paymentDecidedBy || ''
         };
     });
-    return { insurance, buy, fix };
+    return { warranty, buy, fix };
 }
 
 function updatePaymentsBadge() {
     const el = document.getElementById('paymentsBadge');
+    if (!canAcceptPayments()) { el?.classList.add('hidden'); return; }
     if (!el) return;
     const all = getPaymentItems();
-    const n = [].concat(all.insurance, all.buy, all.fix).filter(i => i.state === 'pending').length;
+    const n = [].concat(all.warranty, all.buy, all.fix).filter(i => i.state === 'pending').length;
     el.textContent = n > 99 ? '99+' : String(n);
     el.classList.toggle('hidden', !n || !canAcceptPayments());
 }
@@ -8084,7 +8179,7 @@ function renderPaymentsPage() {
     const csReceipts = getCSAcceptedReceipts().filter(r => receiptDay(r) === today && (isAdminView || String(r.by).toLowerCase() === meName));
     const csMoney = csReceipts.reduce((sum, row) => sum + row.amount, 0);
     const csByName = new Map(state.users.map(u => [String(u.username || '').toLowerCase(), u]));
-    const kindLabel = k => ({ insurance: L('Insurance','تأمين'), 'manual-insurance': L('Insurance','تأمين'), buy: L('Purchase','شراء'), fix: L('Repair','صيانة') })[k] || k;
+    const kindLabel = k => ({ warranty: L('Warranty','ضمان'), 'manual-warranty': L('Warranty','ضمان'), buy: L('Purchase','شراء'), fix: L('Repair','صيانة') })[k] || k;
     const receiptsTable = rows => `<div class="overflow-x-auto"><table class="w-full min-w-[520px] text-start text-xs">
         <thead><tr class="text-slate-500 dark:text-slate-300"><th class="p-3 text-start">${L('Customer', 'العميل')}</th><th class="p-3 text-start">${L('Type', 'النوع')}</th><th class="p-3 text-start">${L('Amount', 'المبلغ')}</th><th class="p-3 text-start">${L('Time', 'الوقت')}</th></tr></thead>
         <tbody class="divide-y divide-slate-100 dark:divide-slate-800">${rows.map(r => { const t = new Date(r.at); const time = /^\d{4}-\d{2}-\d{2}$/.test(String(r.at)) || isNaN(t.getTime()) ? '—' : t.toLocaleTimeString(state.currentLang === 'ar' ? 'ar-EG' : 'en-GB', { hour: 'numeric', minute: '2-digit', hour12: true }); return `<tr><td class="p-3" dir="auto">${escapeHtml(r.customer || '—')}</td><td class="p-3">${escapeHtml(kindLabel(r.kind))}</td><td class="p-3 font-extrabold text-emerald-600 whitespace-nowrap">${money(r.amount)}</td><td class="p-3 whitespace-nowrap">${escapeHtml(time)}</td></tr>`; }).join('')}</tbody>
@@ -8118,7 +8213,7 @@ function renderPaymentsPage() {
         </div>
     </details>`;
     const sections = [
-        { key: 'insurance', icon: 'fa-shield-heart', tone: 'sky', en: 'Insurance', ar: 'التأمين', list: all.insurance },
+        { key: 'warranty', icon: 'fa-shield-heart', tone: 'sky', en: 'Warranty', ar: 'الضمان', list: all.warranty },
         { key: 'buy', icon: 'fa-bag-shopping', tone: 'emerald', en: 'Buy (unit orders)', ar: 'الشراء (طلبات الوحدات)', list: all.buy }
     ];
     const pendingOf = s => s.list.filter(i => i.state === 'pending' && (!todayOnly || i.date === today));
@@ -8226,10 +8321,10 @@ function renderPaymentsPage() {
 
 function decidePayment(kind, id, decision) {
     if (!canAcceptPayments()) {
-        showToast(L('Only the admin or Customer Services can accept payments.', 'يسمح للمسؤول أو خدمة العملاء فقط بقبول المدفوعات.'), 'error');
+        showToast(L('Only admins can accept payments.', 'يسمح للمسؤولين فقط بقبول المدفوعات.'), 'error');
         return;
     }
-    if (kind === 'insurance') { decision === 'approved' ? approveInsurance(id) : rejectInsurance(id); return; }
+    if (kind === 'warranty') { decision === 'approved' ? approveWarranty(id) : rejectWarranty(id); return; }
     state.allOrders = JSON.parse(appStorage.getItem('ca_orders')) || state.allOrders;
     state.allTasks = JSON.parse(appStorage.getItem('ca_tasks')) || state.allTasks;
     const item = kind === 'fix' ? state.tasks.find(t => t.id === id) : state.orders.find(o => o.id === id);
@@ -8256,19 +8351,25 @@ function buildIntakeFolderHtml(folder) {
     const profile = findProfileForFolder(folder);
     const origins = folderOrigins(folder);
     const chip = (text, cls) => `<span class="text-[10px] font-bold px-2 py-0.5 rounded-full ${cls}">${text}</span>`;
+    const open = expandedCustomerFolders.has(folder.id);
     const isAdmin = state.currentUser && isTopAdmin(state.currentUser.role);
     return `
-    <tr id="folder-${folder.id}" class="hover:bg-slate-50 dark:hover:bg-slate-800/40">
-        <td class="px-3 py-2"><span dir="auto" class="font-bold text-slate-800 dark:text-slate-100">${escapeHtml(folder.name || folder.phone || '—')}</span>${profile ? `<span class="block text-[10px] font-bold text-emerald-500">@${escapeHtml(profile.username)}</span>` : ''}</td>
+    <tr onclick="if(!event.target.closest('button,a'))toggleCustomerFolder('${folder.id}')" style="cursor:pointer" id="folder-${folder.id}" class="hover:bg-slate-50 dark:hover:bg-slate-800/40">
+        <td class="px-3 py-2"><button type="button" onclick="toggleCustomerFolder('${folder.id}')" aria-expanded="${open}" dir="auto" class="font-bold text-slate-800 dark:text-slate-100">${escapeHtml(folder.name || folder.phone || '—')} <i class="fa-solid fa-chevron-${open?'up':'down'}"></i></button>${profile ? `<span class="block text-[10px] font-bold text-emerald-500">@${escapeHtml(profile.username)}</span>` : ''}</td>
         <td class="px-3 py-2 font-mono text-slate-500 whitespace-nowrap" dir="ltr">${escapeHtml(folder.phone || '—')}</td>
         <td class="px-3 py-2 whitespace-nowrap">${origins.ours ? chip(L('Ours', 'عملاؤنا'), 'bg-sky-100 text-sky-700 dark:bg-sky-950 dark:text-sky-400') : ''}${origins.arabi && canUseArabi() ? chip(L('Arabi', 'عربي'), 'bg-purple-100 text-purple-700 dark:bg-purple-950 dark:text-purple-400') : ''}</td>
-        <td class="px-3 py-2 whitespace-nowrap">${insuranceChipHtml(folder) || `<span class="text-slate-400">${L('No plan', 'لا توجد خطة')}</span>`}</td>
+        <td class="px-3 py-2 whitespace-nowrap">${warrantyChipHtml(folder) || `<span class="text-slate-400">${L('No plan', 'لا توجد خطة')}</span>`}</td>
         <td class="px-3 py-2 text-slate-400 whitespace-nowrap">${escapeHtml(formatDateTime(folder.createdAt))}</td>
         <td class="px-3 py-2 text-center whitespace-nowrap">
-            <button type="button" onclick="insOpenCustomer('${folder.id}')" title="${L('Open insurance calendar', 'فتح تقويم التأمين')}" class="text-sky-500 hover:bg-sky-50 dark:hover:bg-slate-800 rounded-lg px-2 py-1"><i class="fa-regular fa-calendar-days"></i></button>
+            <button type="button" onclick="insOpenCustomer('${folder.id}')" title="${L('Open warranty calendar', 'فتح تقويم الضمان')}" class="text-sky-500 hover:bg-sky-50 dark:hover:bg-slate-800 rounded-lg px-2 py-1"><i class="fa-regular fa-calendar-days"></i></button>
             ${isAdmin ? `<button type="button" onclick="deleteCustomerFolder('${folder.id}')" title="${L('Delete folder', 'حذف الملف')}" class="text-red-500 hover:bg-red-50 dark:hover:bg-slate-800 rounded-lg px-2 py-1"><i class="fa-solid fa-trash-can"></i></button>` : ''}
         </td>
-    </tr>`;
+        </tr>
+        ${open ? `<tr><td colspan="6" class="p-4 bg-slate-50 dark:bg-slate-800">
+            ${customerDetails(folder,profile)}
+            ${state.tasks.filter(t => t.folderId === folder.id && t.status === 'Done').map(t =>
+                `<div class="job-images"><b>${escapeHtml(t.title || t.id)}</b>${renderRepairPhotosIcon(t,true)}${renderTechNoteView(t)}</div>`).join('')}
+        </td></tr>` : ''}`;
 }
 
 function renderCustomerFolders() {
@@ -8284,6 +8385,14 @@ function renderCustomerFolders() {
     state.users = JSON.parse(appStorage.getItem('ca_users')) || state.users;
     syncCustomerLogSources();
 
+    const imports = document.getElementById('customerSheetUploads');
+    if (imports) imports.innerHTML = `
+        <label class="cursor-pointer inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-emerald-600 text-white text-xs font-bold">
+            <i class="fa-solid fa-file-arrow-up"></i>${L('Upload customer sheet','رفع ملف العملاء')}
+            <input type="file" class="hidden" accept=".csv,.xls,.xlsx" onchange="handleCustomerSheet(this)">
+        </label>
+        ${sheetUploads('sheet')}`;
+
     const head = document.getElementById('customerIntakeHead');
     if (head) {
         head.innerHTML = `
@@ -8292,7 +8401,7 @@ function renderCustomerFolders() {
                 <span class="w-10 h-10 rounded-xl bg-sky-100 text-sky-600 dark:bg-sky-950 dark:text-sky-400 flex items-center justify-center text-lg shrink-0"><i class="fa-solid fa-folder-closed"></i></span>
                 <div class="min-w-0">
                     <h3 class="font-bold text-sm">${L('Customer Folders', 'ملفات العملاء')}</h3>
-                    <p class="text-[11px] text-slate-400 mt-0.5">${L('Open to view registered Cooling Art and Arabi customers.', 'افتح لعرض ملفات عملاء كولينج آرت وعربي.')}</p>
+                    <p class="text-[11px] text-slate-400 mt-0.5">${L('Open to view registered PROMEX and Arabi customers.', 'افتح لعرض ملفات عملاء PROMEX وعربي.')}</p>
                 </div>
             </div>
             <div class="flex items-center gap-3 shrink-0">
@@ -8352,7 +8461,7 @@ function renderCustomerFolders() {
         ? `<table class="w-full text-start border-collapse text-[11px]">
             <thead class="sticky top-0 z-10"><tr class="bg-slate-50 dark:bg-slate-800 border-b border-slate-200 dark:border-slate-700 text-slate-400 font-bold uppercase text-[10px]">
                 <th class="px-3 py-2 text-start">${L('Customer', 'العميل')}</th><th class="px-3 py-2 text-start">${L('Phone', 'الهاتف')}</th>
-                <th class="px-3 py-2 text-start">${L('Source', 'المصدر')}</th><th class="px-3 py-2 text-start">${L('Insurance', 'التأمين')}</th><th class="px-3 py-2 text-start">${L('Customer since', 'عميل منذ')}</th><th class="px-3 py-2"></th>
+                <th class="px-3 py-2 text-start">${L('Source', 'المصدر')}</th><th class="px-3 py-2 text-start">${L('Warranty', 'الضمان')}</th><th class="px-3 py-2 text-start">${L('Customer since', 'عميل منذ')}</th><th class="px-3 py-2"></th>
             </tr></thead>
             <tbody class="divide-y divide-slate-100 dark:divide-slate-800">${folders.map(buildIntakeFolderHtml).join('')}</tbody></table>`
         : `<p class="text-center p-6 text-slate-400 font-bold text-xs">${L('No customer folders yet.', 'لا توجد ملفات عملاء بعد.')}</p>`;
@@ -8436,27 +8545,9 @@ function arabiKey(r) {
 }
 const arabiTaskKey = t => arabiKey({ appliance: applianceOf(t), orderId: t.arabiOrderId, name: t.customerName, address: t.arabiAddress !== undefined ? t.arabiAddress : t.address, fix: t.fix });
 
-// Removes copies of the same row that are still untouched (open + unassigned); keeps the one that has a phone.
-function dedupeArabiTasks() {
-    const seen = new Map();
-    const drop = new Set();
-    state.tasks.filter(t => t.source === 'arabi' && !t.parentTaskId).forEach(t => {
-        const k = arabiTaskKey(t);
-        const first = seen.get(k);
-        if (!first) { seen.set(k, t); return; }
-        const untouched = x => x.status === 'Open' && !x.assignedTo && !x.assistantTo;
-        if (!untouched(t) && !untouched(first)) return;
-        // keep a worked-on row, else the one with the longer phone, else the first
-        const keepNew = !untouched(first) ? false : (!untouched(t) || intakePhoneDigits(t.phone).length > intakePhoneDigits(first.phone).length);
-        if (keepNew) { drop.add(first.id); seen.set(k, t); } else drop.add(t.id);
-    });
-    if (!drop.size) return false;
-    state.allTasks = state.allTasks.filter(t => !drop.has(t.id));
-    saveState();
-    return true;
-}
 
 async function handleArabiFile(input) {
+    const section = cloud.section;
     const file = input.files && input.files[0];
     input.value = '';
     if (!file || !canUseArabi()) return;
@@ -8470,6 +8561,7 @@ async function handleArabiFile(input) {
         showToast(L('That file is not a valid Excel/CSV sheet.', 'هذا الملف ليس ملف إكسل أو CSV صالحاً.'), 'error');
         return;
     }
+        if (section !== cloud.section) return;
     state.allTasks = JSON.parse(appStorage.getItem('ca_tasks')) || state.allTasks;
     state.allOrders = JSON.parse(appStorage.getItem('ca_orders')) || state.allOrders;
     const existing = new Set(state.tasks.filter(t => t.source === 'arabi' && !t.parentTaskId).map(arabiTaskKey));
@@ -8483,6 +8575,7 @@ async function handleArabiFile(input) {
     const known = buildKnownImportRows();
     const usedIds = new Set([...state.allTasks.map(t => t.id), ...removedArabiIds()]);
     const batch = Date.now();
+    const upload = newSheetUpload(file.name);
     const now = new Date();
     let added = 0, duplicates = 0, invalid = 0;
     const created = [];
@@ -8500,16 +8593,16 @@ async function handleArabiFile(input) {
         existing.add(key);
         known.add(r);
         const repeat = imported.has('arabi:' + key) || imported.has('removed-arabi:' + r.orderId);
-        if (!repeat) newLedger.push({ id: 'arabi:' + key });
         let id = createDateBasedId('TSK');
         while (usedIds.has(id)) id = createDateBasedId('TSK');
         usedIds.add(id);
+        if (!repeat) newLedger.push({id:'arabi:' + key,taskId:id});
         const assignedUser = !repeat && r.assigned && state.users.find(u => isPlainTechnician(u) &&
             (normalizeIntakeText(u.username) === normalizeIntakeText(r.assigned) ||
                 normalizeIntakeText(u.name) === normalizeIntakeText(r.assigned)));
         const joinedAddress = [r.building, r.address].filter(Boolean).join(' ').trim();
         created.push({
-            id, title: r.fix, description: `Customer ${r.name || 'N/A'} — Address: ${joinedAddress || 'N/A'}.`,
+            id, ...upload, title: r.fix, description: `Customer ${r.name || 'N/A'} — Address: ${joinedAddress || 'N/A'}.`,
             assignedTo: assignedUser ? assignedUser.username : '',
             importedTechnicianAssigned: repeat ? '' : (r.assigned || ''),
             createdBy: 'Arabi Sheet', createdDate: getLocalDateString(now), createdAt: now.toISOString(),
@@ -8584,44 +8677,89 @@ function withoutClearedArabi(key, rows) {
         changed = true;
         const stillArabi = history.some(h => h.file === 'Arabi Sheet');
         const tags = (f.tags || []).filter(tag => tag !== 'arabi' || stillArabi);
-        if (!history.length && !tags.length && f.source === 'arabi' && !f.insurance) continue;
+        if (!history.length && !tags.length && f.source === 'arabi' && !f.warranty && !f.coverageStart && !f.accountId) continue;
         kept.push({ ...f, history, tags, source: f.source === 'arabi' && tags.includes('ours') && !stillArabi ? 'account' : f.source });
     }
     return changed ? kept : rows;
 }
 
-function removeArabiJobs(rootId) {
-    if (!canUseArabi()) return;
-    const tasks = JSON.parse(appStorage.getItem('ca_tasks')) || state.allTasks;
-    const selected = tasks.filter(t => inSection(t) && t.source === 'arabi' && (!rootId || t.id === rootId));
-    if (!selected.length) return;
-    const ids = new Set(selected.map(t => t.id));
-    includeArabiHandoffs(tasks, ids);
-    const ledger = new Map(loadImportLedger().map(entry => [entry.id, entry]));
-    const remember = id => ledger.set(id, { id });
-    ids.forEach(id => remember('removed-arabi:' + id));
-    selected.filter(t => !t.parentTaskId).forEach(t => remember('arabi:' + arabiTaskKey(t)));
-    saveImportLedger([...ledger.values()]);
-    state.allTasks = withoutClearedArabi('ca_tasks', tasks);
-    state.customerFolders = withoutClearedArabi('ca_customer_folders', loadCustomerFolders());
-    appStorage.setItem('ca_tasks', JSON.stringify(state.allTasks));
-    appStorage.setItem('ca_customer_folders', JSON.stringify(state.customerFolders));
-    arabiLastResult = null;
-    if (!rootId) { arabiQuery = ''; arabiFilter = 'all'; arabiStatus = 'all'; arabiPage = 0; }
-    renderArabiPage();
-    if (getCurrentViewId() === 'admin-dashboard') renderAdminDashboard();
+function newSheetUpload(name) {
+    return {uploadId:crypto.randomUUID(),uploadName:name,uploadedById:state.currentUser.id};
 }
-
+function canManageSheet(task) {
+    const user = state.currentUser;
+    return !!task && inSection(task) && ['arabi','sheet'].includes(task.source) &&
+        (isTopAdmin(user?.role) || (user?.role === 'hr' && !!task.uploadedById && task.uploadedById === user.id));
+}
+function sheetGroup(task) {
+    return task.uploadId || 'legacy-' + (task.arabiBatch || task.createdAt || 'unknown');
+}
+function sheetUploads(source) {
+    const batches = new Map();
+    for (const t of state.tasks) {
+        if (t.source !== source || t.parentTaskId || !canManageSheet(t)) continue;
+        const key = sheetGroup(t);
+        if (!batches.has(key)) batches.set(key,{first:t,count:0});
+        batches.get(key).count++;
+    }
+    if (!batches.size) return '';
+    return `<details class="sheet-uploads">
+        <summary>${isTopAdmin(state.currentUser.role) ? L('Uploaded sheets','الملفات المرفوعة') : L('My sheets','ملفاتي')} (${batches.size})</summary>
+        ${Array.from(batches, ([key,{first,count}]) => {
+            const user = state.users.find(u => u.id === first.uploadedById);
+            return `<div>
+                <div><strong dir="auto">${escapeHtml(first.uploadName || L('Earlier import','ملف سابق'))}</strong>
+                    <small>${escapeHtml(user?.name || user?.username || L('Unknown uploader','رافع الملف غير معروف'))} ·
+                    ${escapeHtml(formatDateTime(first.createdAt))} · ${count} ${L('rows','صف')}</small></div>
+                <button type="button" data-upload="${escapeHtml(key)}" onclick="deleteSheet('${source}',this.dataset.upload)">
+                    <i class="fa-solid fa-trash-can"></i> ${L('Delete sheet','حذف الملف')}
+                </button></div>`;
+        }).join('')}
+    </details>`;
+}
+function deleteSheet(source,key) {
+    const roots = state.tasks.filter(t => t.source === source && !t.parentTaskId && sheetGroup(t) === key);
+    removeImportedJobs(roots);
+}
 function deleteArabiRow(id) {
-    if (!id || !canUseArabi()) return;
-    if (confirm(L('Delete this request and all its assignments?', 'حذف هذا الطلب وكل تكليفاته؟'))) removeArabiJobs(id);
+    removeImportedJobs(getArabiTasks().filter(t => t.id === id));
+}
+function clearArabiRows() {
+    if (isTopAdmin(state.currentUser?.role)) removeImportedJobs(getArabiTasks());
+}
+function removeImportedJobs(roots) {
+    if (!roots.length || !roots.every(canManageSheet)) return;
+    const ids = new Set(roots.map(t => t.id));
+    includeArabiHandoffs(state.tasks,ids);
+    if (!confirm(L(`Delete ${roots.length} imported request(s), including completed tasks, assignments and handoffs?`,
+        `حذف ${roots.length} طلب مستورد بما فيه المهام المكتملة والتكليفات والتحويلات؟`))) return;
+    const ledger = new Map(loadImportLedger().map(row => [row.id,row]));
+    if (roots[0].source === 'arabi') {
+        for (const id of ids) {
+            const key = 'removed-arabi:' + id;
+            ledger.set(key,{id:key});
+        }
+    } else {
+        for (const [key,row] of ledger) if (ids.has(row.taskId)) ledger.delete(key);
+    }
+    saveImportLedger([...ledger.values()]);
+    state.allTasks = state.allTasks.filter(t => !ids.has(t.id));
+    state.customerFolders = loadCustomerFolders().flatMap(f => {
+        const history = (f.history || []).filter(h => !ids.has(h.taskId));
+        if (history.length === (f.history || []).length) return [f];
+        if (!history.length && !f.accountId && !f.warranty && !f.coverageStart && !findProfileForFolder(f)
+            && ['excel','arabi'].includes(f.source) && !state.tasks.some(t => t.folderId === f.id)) return [];
+        const hasArabi = history.some(h => h.file === 'Arabi Sheet');
+        const tags = (f.tags || []).filter(tag => tag !== 'arabi' || hasArabi);
+        return [{...f,history,tags,source:f.source === 'arabi' && !hasArabi ? 'account' : f.source}];
+    });
+    saveState();
+    arabiLastResult = intakeLastResult = null;
+    arabiPage = 0;
+    if (getCurrentViewId() === 'arabi') renderArabiPage();
+    else renderAdminDashboard();
 }
 
-function clearArabiRows() {
-    if (!canUseArabi()) return;
-    if (confirm(L('Delete all Arabi requests, including completed jobs, handoffs and assignments? Reuploaded jobs will need new assignments.',
-        'حذف جميع طلبات العربي، بما فيها المكتملة والتحويلات والتكليفات؟ عند رفعها مرة أخرى ستحتاج إلى تعيين الفريق من جديد.'))) removeArabiJobs();
-}
 
 let arabiStatus = 'all', arabiPage = 0;
 let arabiQuery = '';
@@ -8631,7 +8769,6 @@ function renderArabiPage() {
     const box = document.getElementById('arabiPageBody');
     if (!box) return;
     state.allTasks = JSON.parse(appStorage.getItem('ca_tasks')) || state.allTasks;
-    dedupeArabiTasks();
     if (!availableAppliances().includes(arabiFilter)) arabiFilter = 'all';
     const rows = getArabiTasks();
     const res = arabiLastResult;
@@ -8658,8 +8795,9 @@ function renderArabiPage() {
                 <button type="button" onclick="navigateTo('admin-dashboard')" class="inline-flex items-center gap-2 px-5 py-3 bg-slate-100 dark:bg-slate-800 hover:bg-sky-100 dark:hover:bg-slate-700 font-bold rounded-xl text-xs transition">
                     <i class="fa-solid fa-table-columns"></i> ${L('Open Dashboard', 'فتح لوحة التحكم')}
                 </button>
-                ${rows.length ? `<button type="button" onclick="clearArabiRows()" class="inline-flex items-center gap-2 px-5 py-3 text-red-500 hover:bg-red-50 dark:hover:bg-slate-800 font-bold rounded-xl text-xs transition"><i class="fa-solid fa-trash-can"></i> ${L('Clear all', 'حذف الكل')}</button>` : ''}
+                ${isTopAdmin(state.currentUser?.role) && rows.length ? `<button type="button" onclick="clearArabiRows()" class="inline-flex items-center gap-2 px-5 py-3 text-red-500 hover:bg-red-50 dark:hover:bg-slate-800 font-bold rounded-xl text-xs transition"><i class="fa-solid fa-trash-can"></i> ${L('Clear all', 'حذف الكل')}</button>` : ''}
             </div>
+        ${sheetUploads("arabi")}
             ${resultLine}
         </div>
         <div class="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 overflow-hidden shadow-sm">
@@ -8708,9 +8846,10 @@ function renderArabiCards(rows = getArabiTasks()) {
     });
     const stages = {
         all: L('All', 'الكل'), unassigned: L('Unassigned', 'غير مسند'), assigned: L('Assigned','مسند'),
-        active: L('In progress','قيد التنفيذ'), delayed: L('Delayed','مؤجل'), returned: L('Returned','عائد'), done: L('Done','مكتمل')
+        active: L('In progress','قيد التنفيذ'), delayed: L('Delayed','مؤجل'), returned: L('Returned','عائد'), done: L('Done','مكتمل'),
+        ...Object.fromEntries(ARABI_DISPOSITIONS.map(d => [d.key,L(d.en,d.ar)]))
     };
-    const stageOf = job => getDelayState(job) || (job.status === 'Done' ? 'done' :
+    const stageOf = job => job.arabiDisposition || getDelayState(job) || (job.status === 'Done' ? 'done' :
         job.status === 'In Progress' ? 'active' : isTaskUnassigned(job) ? 'unassigned' : 'assigned');
     const counts = { all: matching.length };
     const visible = matching.filter(t => {
@@ -8737,7 +8876,7 @@ function renderArabiCards(rows = getArabiTasks()) {
         return `<tr>
             <td class="sheet-order"><button type="button" dir="ltr" onclick="${detail}">${escapeHtml(t.arabiOrderId || acId(t.id))}</button>
                 <small>${escapeHtml(t.arabiDate || t.createdDate || '')}</small></td>
-            <td class="sheet-customer"><strong dir="auto">${escapeHtml(t.customerName || '—')}</strong>
+            <td class="sheet-customer"><button type="button" class="text-sky-600 font-bold" onclick="${detail}" dir="auto">${escapeHtml(t.customerName || '—')}</button>
                 ${t.phone ? `<bdi dir="ltr">${escapeHtml(t.phone)}</bdi>` : ''}
                 <small dir="auto">${escapeHtml(t.address || '—')}</small>
                 ${t.areaCode ? `<small>${L('Area','المنطقة')} · ${escapeHtml(t.areaCode)}</small>` : ''}</td>
@@ -8749,7 +8888,7 @@ function renderArabiCards(rows = getArabiTasks()) {
             <td class="sheet-status"><span class="sheet-pill" data-stage="${stage}">${stages[stage]}</span>
                 <small>${escapeHtml(getPhaseLabel(getTaskPhase(job)))}</small></td>
             <td class="sheet-actions"><button type="button" onclick="${detail}">${L('Details','التفاصيل')}</button>
-                <button type="button" aria-label="${L('Delete request','حذف الطلب')}" onclick="deleteArabiRow('${t.id}')"><i class="fa-solid fa-trash-can"></i></button></td>
+                ${canManageSheet(t) ? `<button type="button" aria-label="${L('Delete request','حذف الطلب')}" onclick="deleteArabiRow('${t.id}')"><i class="fa-solid fa-trash-can"></i></button>` : ''}</td>
         </tr>`;
     }).join('');
     box.innerHTML = `<div class="sheet-scroll"><table class="sheet-table"><thead><tr>${labels.map(label => `<th scope="col">${label}</th>`).join('')}</tr></thead>
@@ -9228,13 +9367,13 @@ function removeArea(index) {
 }
 
 function openArabiRequestDetailsModal(taskId) {
-    const task = state.tasks.find(t => t.id === taskId && t.source === 'arabi');
+    const task = state.tasks.find(t => t.id === taskId && ['arabi','sheet'].includes(t.source));
     if (!task || !state.currentUser || !(isTopAdmin(state.currentUser.role) || state.currentUser.role === 'hr')) return;
     const order = makeArabiOrder(task);
     const modal = document.getElementById('orderDetailsModal');
     const subtitle = document.getElementById('orderDetailsSubtitle');
     const body = document.getElementById('orderDetailsBody');
-    if (subtitle) subtitle.textContent = `${order.arabiOrderId || acId(order.id)} · ${order.date || ''} · ${L('Arabi Customer','عميل عربي')}`;
+    if (subtitle) subtitle.textContent = `${order.arabiOrderId || acId(order.id)} · ${order.date || ''} · ${task.source === 'sheet' ? L('Customer sheet','ملف العملاء') : L('Arabi Customer','عميل عربي')}`;
     if (body) body.innerHTML = `<div class="space-y-4">${buildArabiHistoryHtml(order, task)}${task.phone ? `<p class="text-xs text-slate-500"><i class="fa-solid fa-phone me-1"></i>${escapeHtml(task.phone)}</p>` : ''}</div>`;
     if (modal) modal.style.display = 'flex';
 }
@@ -9254,8 +9393,8 @@ function openOrderDetailsModal(orderId) {
     }
 
     const customerUser = state.users.find(u => u.username.toLowerCase() === (order.username || '').toLowerCase());
-    const phone = (customerUser && customerUser.contactPhone) || (customerUser && customerUser.whatsapp) || '';
-    const whatsapp = (customerUser && customerUser.whatsapp) || phone;
+    const phone = (customerUser && customerUser.contactPhone) || (customerUser && customerUser.whatsapp) || order.customerContactPhone || order.customerWhatsApp || '';
+    const whatsapp = (customerUser && customerUser.whatsapp) || order.customerWhatsApp || phone;
 
     const task = state.tasks.find(t => t.orderId === order.id);
     const techUser = task ? state.users.find(u => u.username === task.assignedTo) : null;
@@ -9293,14 +9432,14 @@ function openOrderDetailsModal(orderId) {
 
                 <!-- Status & Payment Card -->
                 <div class="p-4 rounded-2xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700/60 space-y-2">
-                    <span class="text-[10px] font-extrabold uppercase text-slate-400 tracking-wider">${L('Status & Payment', 'الحالة والدفع')}</span>
+                    <span class="text-[10px] font-extrabold uppercase text-slate-400 tracking-wider">${state.currentUser?.role === 'hr' ? L('Status','الحالة') : L('Status & Payment', 'الحالة والدفع')}</span>
                     <div class="flex items-center gap-2 flex-wrap">
                         ${statusBadge}
                         ${taskBadge}
                     </div>
                     <div class="pt-1 text-xs space-y-1 text-slate-600 dark:text-slate-300">
-                        <p><strong>${L('Gateway:', 'بوابة الدفع:')}</strong> ${escapeHtml(order.gateway || 'N/A')}</p>
-                        <p><strong>${L('Base Amount:', 'المبلغ الأساسي:')}</strong> <span class="font-extrabold text-sky-600 dark:text-sky-400">${order.amount > 0 ? `${order.amount.toLocaleString()} EGP` : L('On-Site Quote', 'فحص ميداني')}</span></p>
+                ${state.currentUser?.role !== 'hr' ? `<p><strong>${L('Gateway:', 'بوابة الدفع:')}</strong> ${escapeHtml(order.gateway || 'N/A')}</p>` : ''}
+                ${state.currentUser?.role !== 'hr' ? `<p><strong>${L('Base Amount:', 'المبلغ الأساسي:')}</strong> <span class="font-extrabold text-sky-600 dark:text-sky-400">${order.amount > 0 ? `${order.amount.toLocaleString()} EGP` : L('On-Site Quote', 'فحص ميداني')}</span></p>` : ''}
                         ${getCollectedAmount(order) > 0 ? `<p class="text-emerald-600 dark:text-emerald-400 font-bold"><strong>${L('Collected by Tech:', 'المحصل بواسطة الفني:')}</strong> ${getCollectedAmount(order).toLocaleString()} EGP</p>` : ''}
                     </div>
                 </div>
@@ -9335,6 +9474,7 @@ function openOrderDetailsModal(orderId) {
                     <div>${renderOrderFeedbackCell(order)}</div>
                 </div>
             </div>
+            ${renderJobTechNotes(order, task)}
         `;
     }
 
@@ -9497,7 +9637,6 @@ window.closeOrderDetailsModal = closeOrderDetailsModal;
             task.techNotes = { ...note, photoKeys: [...note.photoKeys, photoKey], photos: [...note.photos, small], at: new Date().toISOString(), by: state.currentUser ? state.currentUser.username : note.by };
             try { saveState(); } catch (e) { console.warn('[Tech note] local save failed:', e); }
             refreshAfterTechNoteChange();
-            scanPlate(taskId, photoKey, full);
             uploadTechNotePhotoToCloud(taskId, photoKey, full);
         } catch (err) {
             console.warn('[Tech note] photo failed:', err);
@@ -9532,7 +9671,6 @@ window.closeOrderDetailsModal = closeOrderDetailsModal;
         const note = getTechNote(task);
         if (index < 0 || index >= note.photos.length) return;
         const photoKey = note.photoKeys[index];
-        plateScans.delete(repairPhotoDbKey(taskId, photoKey));
         if (task.repairSerials) delete task.repairSerials[photoKey];
         task.techNotes = { ...note, photoKeys: note.photoKeys.filter((_, i) => i !== index), photos: note.photos.filter((_, i) => i !== index), at: new Date().toISOString() };
         saveState();
@@ -9571,10 +9709,6 @@ function mergePhotoReadings(local, remote) {
     if (!local || !remote) return local || remote;
     if ((local.captured || 0) !== (remote.captured || 0)) return (local.captured || 0) > (remote.captured || 0) ? local : remote;
     const result = { ...local };
-    if ((remote.barcodeAt || 0) > (local.barcodeAt || 0)) {
-        result.barcode = remote.barcode;
-        result.barcodeAt = remote.barcodeAt;
-    }
     for (const {key, manual, time} of plateFields) {
         if (remote[key] === undefined) continue;
         if (local[key] === undefined || (remote[manual] && !local[manual]) ||
@@ -9587,279 +9721,7 @@ function mergePhotoReadings(local, remote) {
     return result;
 }
 
-const plateScans = new Map();
 const photoSelections = new Map();
-let ocrQueue = Promise.resolve();
-let ocrWorker, ocrIdleTimer;
-
-function plateFromText(raw, slot) {
-    const lines = toAsciiDigits(raw).replace(/[\u200e\u200f\u202a-\u202e\u064b-\u065f\u0640]/g, '').toUpperCase().split(/[\r\n]+/).map(s => s.trim()).filter(Boolean);
-    const label = /((?:ال)?(?:موديل|طراز|نموذج)|(?:ال)?رقم\s*(?:ال)?(?:تسلسلي|مسلسل)|(?:ال)?سيريال|\bMODEL(?:\s*CODE)?|\bMOD\.?|\bM\s*[/.-]\s*N|\bSERIAL|\bS\s*[/.-]\s*N|\bSN|\bSNO)(?:\s*(?:NUMBER|NO\.?|NUM|#))?(?=[\s.:#=-]|$)/g;
-    const found = { model: new Set(), value: new Set() };
-    function groupedSerial(text) {
-        const parts = text.trim().split(/\s+/);
-        if (parts.length < 2 || parts.length > 5 || !parts.every(p => /^[A-Z0-9-]{2,18}$/.test(p) && /\d/.test(p))) return '';
-        if (parts.some(p => /^\d+(V|W|HZ|KG|KW|BTU)$/.test(p))) return '';
-        return parts.join('').length >= 9 && parts.join('').length <= 48 ? parts.join(' ') : '';
-    }
-    function add(field, text) {
-        const clean = text.trim().replace(/^[\s.:#=-]+/, '');
-        const grouped = field === 'value' && groupedSerial(clean);
-        if (grouped) { found.value.add(grouped); return; }
-        const code = clean.match(/^[A-Z0-9][A-Z0-9./_()+-]{2,46}[A-Z0-9)](?=$|[\s,;|])/i)?.[0];
-        if (!code || !/\d/.test(code) || /^(?:MODEL|VOLTAGE|POWER|DATE|RATED|PART|TYPE)|^\d{4}[-/]\d{1,2}[-/]\d{1,2}$|^\d+(?:V|HZ|KW|W|KG|BTU)$/.test(code)) return;
-        if (/^\s+\d/.test(clean.slice(code.length))) return;
-        found[field].add(code);
-    }
-    let labeled = false;
-    lines.forEach((line, i) => {
-        const markers = [...line.matchAll(label)];
-        markers.forEach((m, j) => {
-            labeled = true;
-            const part = line.slice(m.index + m[0].length, markers[j+1]?.index).replace(/^[\s.:#=-]+/, '');
-            const next = lines[i+1] || '';
-            const field = /^(M|(?:ال)?(?:موديل|طراز|نموذج))/.test(m[1]) ? 'model' : 'value';
-            const before = line.slice(0, m.index).replace(/[\s.:#=-]+$/, '');
-            const rtlValue = j === 0 && /[ء-ي]/.test(m[1]) && /^[A-Z0-9./_-]+(?: +[A-Z0-9-]+)*$/.test(before) ? before : '';
-            add(field, part || rtlValue || (j === markers.length-1 && !next.match(label) ? next : ''));
-        });
-    });
-    // Common appliance plates have the model and the barcode caption on separate stickers.
-    if (!found.value.size) for (const line of lines) {
-        const grouped = groupedSerial(line);
-        if (grouped && /[A-Z]/.test(grouped) && /\b\d{5,}\b/.test(grouped)) found.value.add(grouped);
-    }
-    if (!found.model.size) for (const line of lines) {
-        for (const match of line.matchAll(/\b(?:AU|AY|AH|AE|CU|CS|RAS|AS|AR)-[A-Z0-9-]{4,20}\b/g))
-            if (/\d/.test(match[0])) add('model', match[0]);
-    }
-    // Only infer the kind for a single cropped code in a dedicated capture slot.
-    if (!labeled && !found.model.size && !found.value.size && plateSlots.has(slot) && lines.length === 1 && /^[A-Z0-9._/-]{7,48}$/.test(lines[0]))
-        add(/model$/i.test(slot) ? 'model' : 'value', lines[0]);
-    const result = {};
-    for (const [key, codes] of Object.entries(found)) if (codes.size === 1) result[key] = [...codes][0];
-    return result;
-}
-
-// Work on a temporary high-contrast copy; the uploaded photo stays unchanged.
-function plateCanvas(img, rect) {
-    const x = rect?.x || 0, y = rect?.y || 0;
-    const w = rect?.w || img.naturalWidth, h = rect?.h || img.naturalHeight;
-    const scale = Math.min(4, 2200 / Math.max(w, h));
-    const canvas = document.createElement('canvas');
-    canvas.width = Math.max(1, Math.round(w * scale));
-    canvas.height = Math.max(1, Math.round(h * scale));
-    const ctx = canvas.getContext('2d');
-    ctx.filter = 'grayscale(1) contrast(145%)';
-    ctx.drawImage(img, x, y, w, h, 0, 0, canvas.width, canvas.height);
-    if (rect?.caption) {
-        // Stretch the narrow brightness range on shaded labels and leave
-        // a white margin around the characters for single-line recognition.
-        const pixels = ctx.getImageData(0, 0, canvas.width, canvas.height);
-        const data = pixels.data;
-        let low = 255, high = 0;
-        for (let i = 0; i < data.length; i += 4) {
-            low = Math.min(low, data[i]);
-            high = Math.max(high, data[i]);
-        }
-        if (high > low) for (let i = 0; i < data.length; i += 4)
-            data[i] = data[i+1] = data[i+2] = (data[i] - low) * 255 / (high - low);
-        canvas.width += 24;
-        canvas.height += 24;
-        ctx.fillStyle = '#fff';
-        ctx.fillRect(0, 0, canvas.width, canvas.height);
-        ctx.putImageData(pixels, 12, 12);
-    }
-    return canvas.toDataURL('image/png');
-}
-
-async function loadPlateImage(src) {
-    const img = new Image();
-    img.crossOrigin = 'anonymous';
-    img.src = mediaSrc(src);
-    await img.decode();
-    return img;
-}
-
-// Locate a band of parallel dark bars. Inspect the pixels below it separately
-// so the rest of the appliance plate cannot mask a small printed serial.
-function findBarcodeBand(pixels, width, height) {
-    const rows = [];
-    const gap = Math.max(9, Math.round(width / 70));
-    for (let y = 0; y < height; y += 2) {
-        let left = 0, last = -gap, count = 0, direction = 0, best = null;
-        for (let x = 1; x < width; x++) {
-            const pos = (y * width + x) * 4;
-            const diff = pixels[pos + 1] - pixels[pos - 3];
-            if (Math.abs(diff) < 24) continue;
-            if (x - last > gap) { left = x; count = 0; direction = 0; }
-            last = x;
-            if (Math.sign(diff) === direction) continue;
-            direction = Math.sign(diff);
-            count++;
-            if (count >= 22 && x - left >= 48 && (!best || count > best.count))
-                best = { left, right: x, count, y };
-        }
-        if (best) rows.push(best);
-    }
-    let current, best;
-    for (const row of rows) {
-        if (!current || row.y - current.bottom > 4 || Math.abs(row.left - current.left) > 20 ||
-            Math.abs(row.right - current.right) > 20) {
-            current = { ...row, bottom: row.y, score: 0 };
-        }
-        current.bottom = row.y;
-        current.score += row.count;
-        if (current.bottom - current.y >= 8 && (!best || current.score > best.score)) best = current;
-    }
-    if (!best) return null;
-    const margin = Math.ceil((best.right - best.left) * .12);
-    const x = Math.max(0, best.left - margin);
-    const w = Math.min(width, best.right + margin) - x;
-    const h = best.bottom - best.y;
-    if (w < h * 1.4) return null;
-    return { x, w, y: Math.max(0, best.y - 3), h: Math.min(h + 6, height - best.y),
-        below: best.bottom + 2, textHeight: Math.min(height - best.bottom - 2, Math.round(w * .16)) };
-}
-
-function plateRegions(img) {
-    const canvas = document.createElement('canvas');
-    const w = canvas.width = img.naturalWidth;
-    const h = canvas.height = img.naturalHeight;
-    const ctx = canvas.getContext('2d');
-    ctx.drawImage(img, 0, 0);
-    const band = findBarcodeBand(ctx.getImageData(0, 0, w, h).data, w, h);
-    if (!band) return {};
-    const bars = plateCanvas(img, band);
-    const caption = band.textHeight >= 10 ? plateCanvas(img, { ...band, y: band.below, h: band.textHeight, caption: true }) : null;
-    return { bars, caption };
-}
-
-let barcodeLibrary;
-async function barcodeFromPhoto(img, bars) {
-    const valid = code => /^[A-Z0-9._ /-]{5,64}$/i.test(code) && /\d/.test(code);
-    if (window.BarcodeDetector) {
-        try {
-            const detections = await new BarcodeDetector({ formats: ['code_128','code_39','code_93','itf'] }).detect(img);
-            const codes = [...new Set(detections.map(d => d.rawValue).filter(valid))];
-            if (codes.length) return codes.length === 1 ? codes[0] : '';
-        } catch { /* Mobile browsers vary in supported formats. */ }
-    }
-    if (!window.ZXingBrowser) {
-        barcodeLibrary ||= new Promise((resolve, reject) => {
-            const tag = document.createElement('script');
-            tag.src = 'https://unpkg.com/@zxing/browser@0.1.5';
-            tag.onload = resolve;
-            tag.onerror = reject;
-            document.head.appendChild(tag);
-        }).catch(err => { barcodeLibrary = null; throw err; });
-        await barcodeLibrary;
-    }
-    const reader = new window.ZXingBrowser.BrowserMultiFormatOneDReader();
-    const codes = new Set();
-    // Scan overlapping horizontal strips as well as the center of the full image.
-    for (const top of (bars ? ['band', null] : [null, 0, .25, .5])) {
-        try {
-            const input = top === 'band' ? await loadPlateImage(bars) : top === null ? img : await loadPlateImage(plateCanvas(img, {
-                x: 0, y: top * img.naturalHeight, w: img.naturalWidth, h: img.naturalHeight / 2
-            }));
-            const code = (await reader.decodeFromImageElement(input)).getText().trim();
-            if (valid(code)) codes.add(code);
-        } catch { /* No readable barcode in this region. */ }
-    }
-    return codes.size === 1 ? [...codes][0] : '';
-}
-
-async function recognizePlate(image, slot, enhance = false) {
-    let img, regions = {};
-    try {
-        img = await Promise.race([loadPlateImage(image), new Promise((_, reject) => setTimeout(reject, 8000))]);
-        regions = plateRegions(img);
-    } catch { /* Keep the full-image OCR path available. */ }
-    const barcode = Promise.race([img ? barcodeFromPhoto(img, regions.bars).catch(() => '') : Promise.resolve(''),
-        new Promise(resolve => setTimeout(() => resolve(''), 12000))]);
-    const [code, fields] = await Promise.all([barcode, recognizePlateText(image, slot, enhance, regions.caption, img)]);
-    if (!code) return fields;
-    // A barcode can be a stock number. Require review before treating it as the serial.
-    return { ...fields, barcode: code };
-}
-
-async function recognizePlateText(image, slot, enhance, caption, img) {
-    clearTimeout(ocrIdleTimer);
-    let deadline;
-    const work = async () => {
-        if (!window.Tesseract) await new Promise((resolve, reject) => {
-            const tag = document.createElement('script');
-            tag.src = 'https://cdn.jsdelivr.net/npm/tesseract.js@6.0.1/dist/tesseract.min.js';
-            tag.onload = resolve;
-            tag.onerror = reject;
-            document.head.appendChild(tag);
-        });
-        if (expired) return '';
-        if (!ocrWorker) {
-            const options = { errorHandler: () => {} };
-            let worker;
-            try { worker = await window.Tesseract.createWorker(['eng', 'ara'], 1, options); }
-            catch { worker = await window.Tesseract.createWorker('eng', 1, options); }
-            if (expired) { worker.terminate(); return ''; }
-            ocrWorker = worker;
-            await worker.setParameters({ tessedit_pageseg_mode: '11' });
-        }
-        if (expired) return '';
-        let input = image;
-        if (enhance) {
-            try { input = plateCanvas(img || await loadPlateImage(image)); } catch { /* Try the original. */ }
-        }
-        if (expired) return null;
-        const result = await ocrWorker.recognize(input);
-        const fields = plateFromText(result.data.text, slot);
-        const readings = [result.data.text];
-        if (img && (!fields.model || !fields.value || caption) && !expired) {
-            const second = await ocrWorker.recognize(enhance ? image : plateCanvas(img));
-            readings.push(second.data.text);
-            const retry = plateFromText(second.data.text, slot);
-            if (retry.value && fields.value && retry.value.replace(/\s/g,'') !== fields.value.replace(/\s/g,'')) fields.conflict = true;
-            for (const key of ['model', 'value']) if (!fields[key] && retry[key]) fields[key] = retry[key];
-        }
-        if (caption && !expired) {
-            const worker = ocrWorker;
-            try {
-                await worker.setParameters({ tessedit_pageseg_mode: '7', tessedit_char_whitelist: 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789- ' });
-                const row = await worker.recognize(caption);
-                const text = row.data.text.trim();
-                const code = plateFromText(text, 'serial').value;
-                readings.push(text);
-                if (code && row.data.confidence >= 55) {
-                    if (!fields.value) fields.value = code;
-                    else if (fields.value.replace(/\s/g,'') !== code.replace(/\s/g,'')) fields.conflict = true;
-                }
-            } catch { /* Preserve any model already read on the main plate. */ }
-            finally {
-                if (!expired) await worker.setParameters({ tessedit_pageseg_mode: '11', tessedit_char_whitelist: '' });
-            }
-        }
-        if (fields.conflict) delete fields.value;
-        fields.raw = [...new Set(readings.map(t => t.trim()).filter(Boolean))].join('\n\n').slice(0, 1600);
-        return fields;
-    };
-    let expired = false;
-    function release() {
-        if (ocrWorker) ocrWorker.terminate();
-        ocrWorker = null;
-    }
-    try {
-        return await Promise.race([work(), new Promise((_, reject) => {
-            deadline = setTimeout(() => reject(new Error('OCR timeout')), 60000);
-        })]);
-    } catch (e) {
-        expired = true;
-        release();
-        return null;
-    } finally {
-        clearTimeout(deadline);
-        ocrIdleTimer = setTimeout(release, 45000);
-    }
-}
 
 function canChangePlate(task) {
     const u = state.currentUser;
@@ -9873,163 +9735,62 @@ function plateSource(task, slot) {
     return note.photos[note.photoKeys.indexOf(slot)];
 }
 
-const plateFailures = new Set();
-const plateReports = new Map();
-const viewerScans = new Map();
-
-function barcodeHint(task, slot, editable) {
-    const info = task.repairSerials?.[slot];
-    if (!info?.barcode || info.barcode === info.value) return '';
-    return `<span class="block text-xs break-all">${L('Barcode · verify before use', 'باركود · تأكد قبل الاستخدام')}
-        <bdi class="block font-mono select-all" dir="ltr">${escapeHtml(info.barcode)}</bdi>
-        ${editable ? `<button type="button" class="underline" onclick="editPlateField('${task.id}','${slot}','value',true)">${L('Use as serial','استخدام كرقم تسلسلي')}</button>` : ''}
-    </span>`;
-}
-
-function viewerReading(task, slot) {
-    const key = repairPhotoDbKey(task.id, slot);
-    const reading = task.repairSerials?.[slot] || {};
-    const scanning = plateScans.has(key);
-    const pending = plateSource(task, slot) === true;
-    const editable = canChangePlate(task);
-    const fields = plateFields.map(field => {
-        const value = reading[field.key];
-        const status = value ? (reading[field.manual] ? L('Confirmed','مؤكد') : L('Check reading','راجع القراءة')) : '';
-        const display = value || (field.key === 'value' && reading.barcode ? L('Verify barcode below','راجع الباركود أدناه') : scanning ? L('Reading…','جاري القراءة…') : L('Not detected','لم يُقرأ'));
-        return `<div class="pv-field">
-            <div><span>${L(...field.title)}</span>
-                ${editable ? `<button type="button" onclick="editPlateField('${task.id}','${slot}','${field.key}')">${value ? L('Edit','تعديل') : L('Enter','إدخال')}</button>` : ''}
-            </div>
-            <bdi dir="ltr" class="${value ? 'pv-code' : 'pv-empty'}">${escapeHtml(display)}</bdi>
-            ${status ? `<small>${status}</small>` : ''}
-        </div>`;
-    }).join('');
-    const report = plateReports.get(key);
-    const latest = report && report.captured === (reading.captured || 0) ? report : null;
-    const hint = latest?.conflict ? L('Serial readings disagree. Check the photo.', 'قراءات السيريال مختلفة. راجع الصورة.') :
-        latest && (!reading.value || !reading.model) ? L('Enlarge and select one line of text.', 'كبّر الصورة وحدد سطرًا واحدًا فقط.') : '';
-    const message = pending ? L('Awaiting upload','في انتظار رفع الصورة') : scanning ? L('Scanning photo…','جاري فحص الصورة…') :
-        plateFailures.has(key) ? L('OCR failed to load or read the photo. Retry.', 'تعذّر تشغيل القارئ أو تحميل الصورة. أعد المحاولة.') : hint;
-    return `<div data-serial-field="${escapeHtml(task.id+':'+slot)}" data-viewer="1" class="pv-readings">
-        ${fields}${barcodeHint(task, slot, editable)}
-        ${latest?.raw ? `<details class="text-xs"><summary class="cursor-pointer">${L('OCR text','النص المقروء')}</summary>
-            <div dir="auto" class="whitespace-pre-wrap break-all max-h-32 overflow-auto select-text">${escapeHtml(latest.raw)}</div></details>` : ''}
-        <div class="pv-tools" aria-live="polite">${message ? `<small>${message}</small>` : ''}
-        ${editable && !scanning && !pending ? `<button type="button" onclick="scanPlate('${task.id}','${slot}',null,true)"><i class="fa-solid fa-expand"></i> ${L('Rescan','إعادة القراءة')}</button>` : ''}</div>
-    </div>`;
-}
-
+// A serial belongs to one specific image, including images in technician notes.
 function plateField(task, slot, summary = false) {
-    if (!plateSource(task, slot)) return '';
-    const reading = task.repairSerials?.[slot] || {};
-    const scanning = plateScans.has(repairPhotoDbKey(task.id, slot));
-    const label = repairPhotoSlots(task).find(([k]) => k === slot)?.[1];
-    const editable = !summary && canChangePlate(task);
-    const details = plateFields.map(({key, manual, title}) => {
-        const value = reading[key];
-        if (!value && !editable) return '';
-        const caption = value ? L(...title) : L('Add ' + title[0].toLowerCase(), 'إضافة ' + title[1]);
-        const content = `<span class="font-bold">${caption}</span>
-            ${value ? `<bdi dir="ltr" class="block font-mono font-bold select-all">${escapeHtml(value)}</bdi>
-            <small>${reading[manual] ? L('Confirmed','تم التأكيد') : L('Auto · check','تلقائي · راجع')}</small>` : ''}`;
-        return editable ? `<button type="button" class="block text-sky-600 py-1 w-full" onclick="editPlateField('${task.id}','${slot}','${key}')">${content} <i class="fa-solid fa-pen text-[10px]"></i></button>`
-            : `<span class="block">${content}</span>`;
-    }).join('');
-    const status = scanning ? L('Reading…','جاري القراءة…') : !reading.value && !reading.model ? L('Needs review','يحتاج مراجعة') : '';
-    return `<span data-serial-field="${escapeHtml(task.id + ':' + slot)}" data-summary="${Number(summary)}" class="block mt-1 text-xs normal-case break-words">
-        ${summary && label && (details || scanning) ? `<span class="block font-bold">${L(...label)}</span>` : ''}
-        ${details}${barcodeHint(task, slot, editable)}${!summary || scanning ? status : ''}
-        ${editable && !scanning ? `<button type="button" class="block w-full text-sky-600 underline py-1" onclick="scanPlate('${task.id}','${slot}')">${L('Scan photo','قراءة الصورة')}</button>` : ''}
+    if (!plateSource(task,slot)) return '';
+    const record = task.repairSerials?.[slot] || {};
+    const label = repairPhotoSlots(task).find(([key]) => key === slot)?.[1];
+    const title = (summary && label ? L(...label) + ' · ' : '') + L('Serial number','الرقم التسلسلي');
+    const value = escapeHtml(record.value || '');
+    const model = record.model ? `<small>${L('Model','الموديل')} <bdi>${escapeHtml(record.model)}</bdi></small>` : '';
+    const editable = canChangePlate(task) && task.status === 'Done';
+    if (!editable && !value && !model) return '';
+    return `<span class="photo-serial" data-task="${escapeHtml(task.id)}" data-slot="${escapeHtml(slot)}" data-captured="${record.captured || 0}">
+        ${editable ? `<label>${title}
+            <input type="text" dir="auto" value="${value}" autocomplete="off"
+                placeholder="${L('Enter serial number','أدخل الرقم التسلسلي')}"
+                onkeydown="if(event.key==='Enter'){event.preventDefault();savePhotoSerial(this)}">
+        </label>
+        <button type="button" onclick="savePhotoSerial(this)"><i class="fa-solid fa-check"></i> ${L('Save','حفظ')}</button>`
+            : value ? `<small>${title} <bdi>${value}</bdi></small>` : ''}
+        ${model}
     </span>`;
 }
 
-function refreshPlate(task, slot) {
-    document.querySelectorAll('[data-serial-field]').forEach(el => {
-        if (el.dataset.serialField === task.id + ':' + slot)
-            el.outerHTML = el.dataset.viewer ? viewerReading(task, slot) : plateField(task, slot, el.dataset.summary === '1');
-    });
-}
-
-function savePlate(task, slot, values, manual) {
-    task.repairSerials ||= {};
-    const old = task.repairSerials[slot];
-    const record = { ...old };
-    if (values.barcode) {
-        record.barcode = values.barcode;
-        record.barcodeAt = Date.now();
-    }
-    for (const field of plateFields) {
-        if (values[field.key] === undefined || (!manual && record[field.manual])) continue;
-        record[field.key] = values[field.key];
-        record[field.manual] = manual;
-        record[field.time] = Math.max(Date.now(), (record[field.time] || 0) + 1);
-    }
-    task.repairSerials[slot] = record;
-    try { appStorage.setItem('ca_tasks', JSON.stringify(state.allTasks)); }
-    catch {
-        task.repairSerials[slot] = old;
-        showToast(L('Could not save the reading. Please retry.', 'تعذر حفظ البيانات. حاول مرة أخرى.'), 'error');
-    }
-    refreshPlate(task, slot);
-}
-
-function editPlateField(id, slot, key, useBarcode = false) {
+async function savePhotoSerial(control) {
+    const box = control.closest('.photo-serial');
+    const {task:id,slot,captured} = box.dataset;
     const task = state.tasks.find(t => t.id === id);
-    const field = plateFields.find(f => f.key === key);
-    if (!task || !field || !plateSource(task, slot) || !canChangePlate(task)) return;
-    const entered = prompt(L(...field.title), task.repairSerials?.[slot]?.[useBarcode ? 'barcode' : key] || '');
-    if (entered === null) return;
-    const value = toAsciiDigits(entered).trim();
-    if (value && !/^[a-zA-Z0-9 ._()+/-]{1,64}$/.test(value)) {
-        showToast(L('Check the format.', 'راجع الصيغة.'), 'error');
+    if (!task || !canChangePlate(task) || task.status !== 'Done' || !plateSource(task,slot)) return;
+    const previous = task.repairSerials?.[slot] || {};
+    if (String(previous.captured || 0) !== captured) {
+        showToast(L('Photo changed. Reopen it before saving.', 'تغيرت الصورة. أعد فتحها قبل الحفظ.'),'error');
         return;
     }
-    savePlate(task, slot, { [key]: value }, true);
-}
-
-function scanPlate(id, slot, image, enhance = false, onlyMissing = false) {
-    const task = state.tasks.find(t => t.id === id);
-    if (!task || !plateSource(task, slot) || !canChangePlate(task)) return;
-    const source = image || plateSource(task, slot);
-    if (typeof source !== 'string' || !/^(data:image\/|https:\/\/)/i.test(source)) return;
-    const key = repairPhotoDbKey(id, slot);
-    const scan = Symbol();
-    const captured = task.repairSerials?.[slot]?.captured || 0;
-    const original = plateSource(task, slot);
-    plateFailures.delete(key);
-    plateReports.delete(key);
-    plateScans.set(key, scan);
-    refreshPlate(task, slot);
-    ocrQueue = ocrQueue.catch(() => {}).then(async () => {
-        if (plateScans.get(key) !== scan) return;
-        // A shared preview can be just 480px. Prefer this capture's local original.
-        const full = !image && captured && source.startsWith('data:') ?
-            await loadRepairPhotoFromDb(id, slot, captured).catch(() => null) : null;
-        const values = await recognizePlate(full || source, slot, enhance).catch(() => null);
-        if (plateScans.get(key) !== scan) return;
-        plateScans.delete(key);
-        const current = state.tasks.find(t => t.id === id);
-        if (!current || !plateSource(current, slot)) return;
-        const record = current.repairSerials?.[slot];
-        const same = (record?.captured || 0) === captured;
-        if (!same) { refreshPlate(current, slot); return; }
-        if (values === null) {
-            plateFailures.add(key);
-            viewerScans.delete(key);
-        } else {
-            plateReports.set(key, { captured, raw: values.raw, conflict: values.conflict });
-            if (plateReports.size > 40) plateReports.delete(plateReports.keys().next().value);
-            delete values.raw;
-            delete values.conflict;
+    const value = box.querySelector('input').value.trim();
+    const updated = Math.max(Date.now(), (previous.updated || 0) + 1);
+    task.repairSerials ||= {};
+    task.repairSerials[slot] = {...previous,value,manual:true,updated};
+    appStorage.setItem('ca_tasks',JSON.stringify(state.allTasks));
+    const button = box.querySelector('button');
+    button.disabled = true;
+    try {
+        await syncService();
+        const saved = state.tasks.find(t => t.id === id)?.repairSerials?.[slot];
+        if (saved?.value !== value || String(saved.captured || 0) !== captured) {
+            showToast(L('This photo was updated elsewhere. Reopen it to check the serial.', 'تم تحديث هذه الصورة. أعد فتحها لمراجعة الرقم.'),'error');
+            return;
         }
-        if (values && onlyMissing) {
-            for (const field of plateFields) if (record?.[field.key]) delete values[field.key];
-        }
-        if (same && values && Object.keys(values).length && canChangePlate(current) &&
-            (captured || !plateSlots.has(slot) || plateSource(current, slot) === original)) savePlate(current, slot, values, false);
-        else refreshPlate(current, slot);
-    });
-    return ocrQueue;
+        document.querySelectorAll('.photo-serial').forEach(el => {
+            if (el.dataset.task === id && el.dataset.slot === slot && el.dataset.captured === captured) {
+                const input = el.querySelector('input');
+                if (input && input.value === input.defaultValue) input.value = value;
+                if (input) input.defaultValue = value;
+            }
+        });
+        showToast(L('Serial number saved.', 'تم حفظ الرقم التسلسلي.'),'success');
+    } catch { reportSyncError(); }
+    finally { button.disabled = false; }
 }
 
     // Store compressed previews in the task's cloud-synced record so the admin
@@ -10141,7 +9902,7 @@ function scanPlate(id, slot, image, enhance = false, onlyMissing = false) {
         </button>${serials}`;
     }
 
-    // Opens the shared photo viewer modal (defined in CoolingArt.html as
+    // Opens the shared photo viewer modal (defined in PROMEX.html as
     // #photoViewerModal) with the given task's required repair photo slots. Tapping a
     // thumbnail zooms it in place (renderPhotoZoom) — no more opening the raw
     // data URL in a new tab, which some browsers just showed as a blank page.
@@ -10152,18 +9913,6 @@ function scanPlate(id, slot, image, enhance = false, onlyMissing = false) {
         renderPhotoViewerGrid(taskId);
         const modal = document.getElementById('photoViewerModal');
         if (modal) modal.classList.remove('hidden');
-        const task = state.tasks.find(t => t.id === taskId);
-        if (!task || !canChangePlate(task)) return;
-        for (const [slot] of repairPhotoSlots(task)) {
-            const src = task.repairPhotos?.[slot];
-            const key = repairPhotoDbKey(taskId, slot);
-            const record = task.repairSerials?.[slot];
-            if (typeof src !== 'string' || plateScans.has(key) || (record?.value && record?.model)) continue;
-            const version = record?.captured || stableHash(src);
-            if (viewerScans.get(key) === version) continue;
-            viewerScans.set(key, version);
-            scanPlate(taskId, slot, null, true, true);
-        }
     }
 
     function renderPhotoViewerGrid(taskId) {
@@ -10184,55 +9933,11 @@ function scanPlate(id, slot, image, enhance = false, onlyMissing = false) {
                     </button>
                     <div class="pv-info">
                         <h4>${escapeHtml(L(...lbl))}</h4>
-                        ${viewerReading(task, key)}
+                        ${plateField(task, key)}
                     </div>
                 </article>` : '').join('')}
         </div>`;
         }
-    }
-
-    function enablePlateCrop(task, slot) {
-        const frame = document.getElementById('plateCrop');
-        const img = frame?.querySelector('img');
-        if (!img || !canChangePlate(task)) return;
-        const selection = frame.querySelector('span');
-        const point = e => {
-            const b = img.getBoundingClientRect();
-            return [Math.min(1, Math.max(0, (e.clientX-b.left)/b.width)), Math.min(1, Math.max(0, (e.clientY-b.top)/b.height))];
-        };
-        let start;
-        frame.onpointerdown = e => {
-            if (!e.isPrimary || !img.naturalWidth) return;
-            frame.setPointerCapture(e.pointerId);
-            start = point(e);
-            selection.hidden = true;
-        };
-        frame.onpointermove = e => {
-            if (!start || !e.isPrimary) return;
-            const [x,y] = point(e);
-            selection.hidden = false;
-            Object.assign(selection.style, { left: Math.min(x,start[0])*100+'%', top: Math.min(y,start[1])*100+'%',
-                width: Math.abs(x-start[0])*100+'%', height: Math.abs(y-start[1])*100+'%' });
-        };
-        frame.onpointercancel = () => { start = null; selection.hidden = true; };
-        frame.onpointerup = async e => {
-            if (!start || !e.isPrimary) return;
-            const [x,y] = point(e), [a,b] = start;
-            start = null;
-            const w = Math.abs(x-a), h = Math.abs(y-b);
-            if (w*img.naturalWidth < 24 || h*img.naturalHeight < 8) { selection.hidden = true; return; }
-            const original = plateSource(task, slot);
-            try {
-                const src = await loadPlateImage(img.src);
-                const current = state.tasks.find(t => t.id === task.id);
-                if (!current || plateSource(current, slot) !== original || !frame.isConnected) return;
-                const crop = plateCanvas(src, { x: Math.min(x,a)*src.naturalWidth, y: Math.min(y,b)*src.naturalHeight,
-                    w: w*src.naturalWidth, h: h*src.naturalHeight });
-                scanPlate(task.id, slot, crop);
-            } catch {
-                showToast(L('Could not read the selection. Enter the number manually.', 'تعذرت قراءة الجزء المحدد. أدخل الرقم يدوياً.'), 'error');
-            }
-        };
     }
 
     // Swaps the modal body to a single, large view of one photo, with a Back
@@ -10255,13 +9960,11 @@ function scanPlate(id, slot, image, enhance = false, onlyMissing = false) {
             </button>
             <div class="pv-zoom">
                 <div>
-                    <div id="plateCrop">${repairPhotoImgHtml(taskId, key, 'pv-large', photos[key])}<span hidden></span></div>
-                    ${canChangePlate(task) ? `<p class="pv-hint">${L('Drag a box around the label to scan that area.', 'اسحب لتحديد الملصق وقراءة الجزء المحدد.')}</p>` : ''}
+                        ${repairPhotoImgHtml(taskId, key, 'pv-large', photos[key])}
                 </div>
-                <div class="pv-info"><h4>${escapeHtml(L(...lbl))}</h4>${viewerReading(task, key)}</div>
+                <div class="pv-info"><h4>${escapeHtml(L(...lbl))}</h4>${plateField(task, key)}</div>
             </div>
         </div>`;
-            enablePlateCrop(task, key);
         }
     }
 
@@ -10333,7 +10036,6 @@ function scanPlate(id, slot, image, enhance = false, onlyMissing = false) {
             if (plateSlots.has(key)) {
                 task.repairSerials ||= {};
                 task.repairSerials[key] = { captured, updated: captured, value: '', manual: false };
-                scanPlate(taskId, key, dataUrl);
             }
             try { saveState(); }
             catch (storageError) {
@@ -11735,7 +11437,7 @@ function scanPlate(id, slot, image, enhance = false, onlyMissing = false) {
         };
         const key = areaOf(task);
         if (!key) return [task];
-        const group = state.tasks.filter(t => matchesTaskAppliance(t) && t.status !== 'Done' && areaOf(t) === key);
+        const group = state.tasks.filter(t => matchesTaskAppliance(t) && regularOpen(t) && areaOf(t) === key);
         return group.includes(task) ? group : [task].concat(group);
     }
 
@@ -11749,7 +11451,7 @@ function scanPlate(id, slot, image, enhance = false, onlyMissing = false) {
         }
 
         const task = state.tasks.find(t => t.id === taskId);
-        if (!task || !inSection(task)) return;
+        if (!task || task.arabiDisposition || !inSection(task)) return;
 
         if (task.status === 'Done') {
             showToast('This task is already Done — the assigned technician can no longer be changed.', 'error');
@@ -11837,7 +11539,7 @@ function scanPlate(id, slot, image, enhance = false, onlyMissing = false) {
         renderAdminDashboard();
     }
     window.updateTaskAreaCode = updateTaskAreaCode;
-    
+
     // Marks the task Done. Repair jobs must have the "money received" amount
     // (0 is fine) AND the required repair photos attached first; unit orders collect no money on
     // site and carry no repair photos, so they just finish.
@@ -12086,6 +11788,7 @@ function scanPlate(id, slot, image, enhance = false, onlyMissing = false) {
             phase: nextPhase,
             parentTaskId: task.id,
             locationCoords: task.locationCoords || null,
+        ...(task.uploadId ? {uploadId:task.uploadId,uploadName:task.uploadName,uploadedById:task.uploadedById} : {}),
             ...((task.source === 'arabi' || task.source === 'sheet') ? { source: task.source, customerName: task.customerName, phone: task.phone, address: task.address, fix: task.fix, notes: task.notes, folderId: task.folderId } : {})
         };
         state.allTasks.unshift(next);
@@ -12144,11 +11847,6 @@ function scanPlate(id, slot, image, enhance = false, onlyMissing = false) {
         }
     }
 
-    function handleContactSubmit(e) {
-        e.preventDefault();
-        showToast('Thank you! Your message has been routed to Cooling Art support.', 'success');
-        e.target.reset();
-    }
 
     function getStatusBadge(status) {
         const STATUS_AR = { 'Completed': 'مكتمل', 'Active / Verified': 'نشط / موثق', 'Delivered': 'تم التسليم', 'In Progress': 'قيد التنفيذ', 'On The Way': 'في الطريق', 'Pending Dispatch': 'قيد الإرسال', 'Open': 'مفتوح', 'Done': 'منجز', 'Approved': 'تمت الموافقة', 'Pending': 'بانتظار الموافقة', 'Rejected': 'مرفوض' };
@@ -12269,42 +11967,28 @@ function scanPlate(id, slot, image, enhance = false, onlyMissing = false) {
         const homeNav = document.getElementById('nav-home');
         const productsNav = document.getElementById('nav-products');
         const techFixNav = document.getElementById('nav-tech-fix');
-        const contactNav = document.getElementById('nav-contact');
         const dashNav = document.getElementById('nav-dashboard');
         const customerLogNav = document.getElementById('nav-customer-log');
         const chatsNav = document.getElementById('nav-chats');
         const arabiNav = document.getElementById('nav-arabi');
         const mapNav = document.getElementById('nav-map');
-        const insuranceNav = document.getElementById('nav-insurance');
+        const warrantyNav = document.getElementById('nav-warranty');
 
         const role = state.currentUser ? state.currentUser.role : null;
         const isTechnician = role === 'technician';
         const isCustomerServices = role === 'hr';
 
-        // Technicians get their own stripped-down nav: "Home" (their active
-        // tasks — redirected transparently by navigateTo), "Dashboard" (their
-        // completed-task log), Who Are We, and About & Policies. Everything
-        // else — Products, Tech Fix, Contact, Customer Log, Chats — is hidden
-        // for them. Head admin & Customer Services get Home/Products/Tech-Fix/
-        // Contact as normal, plus Customer Log (and Chats for the support team);
-        // the Dashboard nav link stays hidden since clicking their name
-        // (top-right) already opens the dashboard.
         if (homeNav) homeNav.classList.remove('hidden');
         if (productsNav) productsNav.classList.toggle('hidden', isTechnician);
         if (techFixNav) techFixNav.classList.toggle('hidden', isTechnician || isCustomerServices);
-        if (contactNav) contactNav.classList.toggle('hidden', isTechnician);
         if (dashNav) dashNav.classList.toggle('hidden', !isTechnician);
         if (customerLogNav) customerLogNav.classList.toggle('hidden', !(isTopAdmin(role) || isCustomerServices));
         if (chatsNav) chatsNav.classList.toggle('hidden', !(isTopAdmin(role) || isCustomerServices));
         if (arabiNav) arabiNav.classList.toggle('hidden', !(isTopAdmin(role) || isCustomerServices));
         if (mapNav) mapNav.classList.toggle('hidden', !(isTopAdmin(role) || isCustomerServices));
-        if (insuranceNav) insuranceNav.classList.toggle('hidden', !(isTopAdmin(role) || isCustomerServices));
+        if (warrantyNav) warrantyNav.classList.toggle('hidden', !(isTopAdmin(role) || isCustomerServices));
         const paymentsNav = document.getElementById('nav-payments');
-        if (paymentsNav) paymentsNav.classList.toggle('hidden', !(isTopAdmin(role) || isCustomerServices));
-        if (nonAcView()) {
-            botDismissNudge();
-            for (const id of ['contactBotPanel','contactBotBtn']) document.getElementById(id)?.remove();
-        }
+        if (paymentsNav) paymentsNav.classList.toggle('hidden', !canAcceptPayments());
         updatePaymentsBadge();
         if (typeof updateChatsBadge === 'function') updateChatsBadge();
 
@@ -12319,9 +12003,9 @@ function scanPlate(id, slot, image, enhance = false, onlyMissing = false) {
         navigateTo('home');
     }
 
-    async function bootstrapCoolingArt() {
-        if (window.__coolingArtBootstrapped) return;
-        window.__coolingArtBootstrapped = true;
+    async function bootstrapPROMEX() {
+        if (window.__promexBootstrapped) return;
+        window.__promexBootstrapped = true;
         cleanContent = document.createDocumentFragment();
         for (const el of document.querySelectorAll('#appMain > :not(#serviceSwitcher)')) cleanContent.append(el.cloneNode(true));
         try { await restoreSession(); } finally { document.documentElement.classList.remove('resuming'); }
@@ -12335,7 +12019,7 @@ function scanPlate(id, slot, image, enhance = false, onlyMissing = false) {
         }, 3000);
         applyLanguage();
         renderApp();
-        if (!nonAcView()) initContactBot();
+        initContactBot();
         // Prefer the URL hash (works with browser back/forward), then fall back to the
         // last-visited view so a plain page refresh reopens where the person left off.
         const initialView = location.hash ? location.hash.replace('#', '') : (sessionStorage.getItem('ca_last_view') || 'home');
@@ -12344,9 +12028,9 @@ function scanPlate(id, slot, image, enhance = false, onlyMissing = false) {
     }
 
     if (document.readyState === 'loading') {
-        window.addEventListener('DOMContentLoaded', bootstrapCoolingArt);
+        window.addEventListener('DOMContentLoaded', bootstrapPROMEX);
     } else {
-        bootstrapCoolingArt();
+        bootstrapPROMEX();
     }
 
     function openDeleteOrderModal(orderId, title) {
@@ -12596,11 +12280,8 @@ function scanPlate(id, slot, image, enhance = false, onlyMissing = false) {
             'تواصل مع الدعم للتحقق من هويتك واستعادة حسابك.'), 'info', 6000);
     }
 
-    // ================= CONTACT US BOT (homepage assistant) =================
-    // Floating "Contact Us" assistant: greets the visitor, collects name + phone,
-    // then routes them to Orders / Repairs / Insurance — or hands the conversation
-    // over to the Customer Services team (round-robin assignment).
-    let botStep = 'closed';      // closed | ask_contact | menu | await_issue | in_chat | rate_cs | closed_notice
+// ================= PROMEX SUPPORT CHAT =================
+    let botStep = 'closed';      // closed | menu | await_issue | in_chat | rate_cs | closed_notice
     let botName = '';
     let botPhone = '';
     let botChatId = null;
@@ -12642,20 +12323,6 @@ function scanPlate(id, slot, image, enhance = false, onlyMissing = false) {
     function botSyncHeader() {
         const end = document.getElementById('botEndBtn');
         if (end) end.classList.toggle('hidden', !(botStep === 'in_chat' && botChatId));
-    }
-
-    // Looks up the typed name against our registered accounts (case-insensitive,
-    // matches full name, username, or first name so "ahmed" / "Ahmed" / "Ahmed Hassan"
-    // all resolve to the same registered customer).
-    function findRegisteredUserByName(nameInput) {
-        const q = String(nameInput || '').trim().toLowerCase();
-        if (!q) return null;
-        return state.users.find(u => {
-            const uName = String(u.name || '').trim().toLowerCase();
-            const uUser = String(u.username || '').trim().toLowerCase();
-            const uFirst = uName.split(' ')[0];
-            return uName === q || uUser === q || uFirst === q;
-        }) || null;
     }
 
     // Lets the visitor reset the assistant at any point (main menu, mid-issue, or
@@ -12812,19 +12479,20 @@ function scanPlate(id, slot, image, enhance = false, onlyMissing = false) {
         ]);
     }
 
+    let botPolling = false;
     function initContactBot() {
         if (document.getElementById('contactBotBtn')) return;
 
         const btn = document.createElement('button');
         btn.id = 'contactBotBtn';
         btn.type = 'button';
-        btn.title = L('Contact Us', 'تواصل معنا');
-        btn.className = 'fixed right-4 z-[60] flex flex-col items-center gap-1.5 bg-transparent p-0';
+        btn.title = L('Chat', 'الدعم');
+        btn.className = 'fixed left-4 z-[60] flex flex-col items-center gap-1.5 bg-transparent p-0';
         btn.innerHTML = `
         <span class="relative w-14 h-14 rounded-full bg-sky-500 hover:bg-sky-600 text-white shadow-lg shadow-sky-500/40 flex items-center justify-center transition hover:scale-105">
             <i class="fa-solid fa-headset text-xl"></i><span class="bot-dot">1</span>
         </span>
-        <span class="text-[10px] font-extrabold uppercase tracking-wide text-white bg-sky-600/90 px-2.5 py-1 rounded-full shadow">${L('Contact Us', 'تواصل معنا')}</span>`;
+        <span class="text-[10px] font-extrabold uppercase tracking-wide text-white bg-sky-600/90 px-2.5 py-1 rounded-full shadow">${L('Chat', 'الدعم')}</span>`;
         btn.onclick = toggleContactBot;
         document.body.appendChild(btn);
 
@@ -12845,14 +12513,14 @@ function scanPlate(id, slot, image, enhance = false, onlyMissing = false) {
 
         const panel = document.createElement('div');
         panel.id = 'contactBotPanel';
-        panel.className = 'hidden fixed right-4 z-[60] w-[calc(100vw-2.5rem)] max-w-sm bg-white dark:bg-slate-900 rounded-3xl border border-slate-200 dark:border-slate-800 shadow-2xl flex flex-col overflow-hidden';
+        panel.className = 'hidden fixed left-4 z-[60] w-[calc(100vw-2.5rem)] max-w-sm bg-white dark:bg-slate-900 rounded-3xl border border-slate-200 dark:border-slate-800 shadow-2xl flex flex-col overflow-hidden';
         panel.innerHTML = `
         <div class="bg-gradient-to-r from-sky-600 to-cyan-500 text-white px-5 py-4 flex items-center justify-between shrink-0">
             <div class="flex items-center gap-3">
                 <div class="w-9 h-9 rounded-xl bg-white/20 flex items-center justify-center"><i class="fa-solid fa-headset"></i></div>
                 <div>
-                    <span class="block text-sm font-extrabold">${L('Contact Us', 'تواصل معنا')}</span>
-                    <span class="block text-[10px] text-sky-100"><span class="bot-online"></span>${L('Cooling Art Assistant · Online', 'مساعد كولينج آرت · متصل')}</span>
+                    <span class="block text-sm font-extrabold">${L('Chat', 'الدعم')}</span>
+                    <span class="block text-[10px] text-sky-100"><span class="bot-online"></span>${L('PROMEX Assistant · Online', 'مساعد PROMEX · متصل')}</span>
                 </div>
             </div>
             <div class="flex items-center gap-3 shrink-0">
@@ -12861,6 +12529,10 @@ function scanPlate(id, slot, image, enhance = false, onlyMissing = false) {
                 <button type="button" onclick="toggleContactBot()" class="text-white/80 hover:text-white"><i class="fa-solid fa-xmark"></i></button>
             </div>
         </div>
+            <details id="botSupport" class="bot-support">
+                <summary><i class="fa-solid fa-phone"></i> ${L('Call, WhatsApp or email','اتصال أو واتساب أو بريد إلكتروني')}</summary>
+                <div id="botSupportLinks"></div>
+            </details>
         <div id="chatBotMessages" class="flex-1 min-h-[200px] max-h-[45vh] overflow-y-auto p-4 space-y-3 text-xs bg-slate-50 dark:bg-slate-950/50"></div>
         <div id="chatBotMenu" class="shrink-0 border-t border-slate-100 dark:border-slate-800 p-3 space-y-2 hidden"></div>
         <form id="chatBotForm" class="shrink-0 border-t border-slate-100 dark:border-slate-800 p-3 flex gap-2 bg-white dark:bg-slate-900">
@@ -12872,6 +12544,8 @@ function scanPlate(id, slot, image, enhance = false, onlyMissing = false) {
 
         // While the customer is in a CS conversation and the panel is open, poll
         // for the agent's replies so they appear without refreshing.
+        if (botPolling) return;
+        botPolling = true;
         setInterval(() => {
             const p = document.getElementById('contactBotPanel');
             if (botStep === 'in_chat' && botChatId && p && !p.classList.contains('hidden')) renderBotMessages();
@@ -12883,9 +12557,11 @@ function scanPlate(id, slot, image, enhance = false, onlyMissing = false) {
         const opening = panel.classList.contains('hidden');
         panel.classList.toggle('hidden');
         if (!opening) return;
+        renderSupportLinks();
+        document.getElementById('botSupport').open = !state.currentUser;
         botDismissNudge();
         if (window.matchMedia && matchMedia('(hover: hover)').matches) setTimeout(() => { const i = document.getElementById('chatBotInput'); if (i) i.focus(); }, 80);
-        if (botStep === 'closed' || botStep === 'ask_contact') startBotConversation();
+        if (botStep === 'closed') startBotConversation();
         else if (botStep === 'menu') showBotMainMenu();
         else if (botStep === 'in_chat') renderBotMessages();
         else if (botStep === 'closed_notice') {
@@ -12958,7 +12634,7 @@ function scanPlate(id, slot, image, enhance = false, onlyMissing = false) {
         if (box) box.innerHTML = '';
         botBusyUntil = 0;
         botHideMenu();
-        botStep = 'ask_contact';
+        botStep = 'menu';
         botName = '';
         botPhone = '';
         botMatchedUserId = null;
@@ -12969,20 +12645,21 @@ function scanPlate(id, slot, image, enhance = false, onlyMissing = false) {
         if (state.currentUser) {
             botName = state.currentUser.name || state.currentUser.username;
             botMatchedUserId = state.currentUser.id;
-            botPhone = state.currentUser.phone || '';
+            botPhone = state.currentUser.contactPhone || state.currentUser.whatsapp || state.currentUser.phone || '';
             // A chat that is still open is picked up exactly where it was left.
             const openChat = csFindOpenChatFor(botMatchedUserId);
             if (openChat) { botResumeChat(openChat); return; }
             botStep = 'menu';
-            botAddMessage('bot', `<strong>${L('Hello!', 'مرحباً!')} ${escapeHtml(botName)} 👋</strong><br>${L('Welcome back to Cooling Art. What can I help you with?', 'أهلاً بعودتك إلى كولينج آرت. كيف يمكنني مساعدتك؟')}`);
+            botAddMessage('bot', `<strong>${L('Hello!', 'مرحباً!')} ${escapeHtml(botName)} 👋</strong><br>${L('Welcome back to PROMEX. What can I help you with?', 'أهلاً بعودتك إلى PROMEX. كيف يمكنني مساعدتك؟')}`);
             const unrated = csFindUnratedClosedChatFor(botMatchedUserId);
             if (unrated) { botAskCsRating(unrated.id, () => showBotMainMenu()); return; }
             showBotMainMenu();
             return;
         }
 
-        botAddMessage('bot', L('Sign in to contact Customer Service and see your conversations.', 'سجّل الدخول للتواصل مع خدمة العملاء وفتح محادثاتك.'));
-        botShowMenu([{icon:'fa-user',label:L('Sign in','تسجيل الدخول'),action:'openAuthModal()'}]);
+        botStep = 'menu';
+        botAddMessage('bot', L('Welcome to PROMEX. How can we help?', 'أهلاً بك في PROMEX. كيف نساعدك؟'));
+        showBotMainMenu();
     }
 
     function handleBotInput() {
@@ -13013,20 +12690,14 @@ function scanPlate(id, slot, image, enhance = false, onlyMissing = false) {
             return;
         }
 
-        if (botStep === 'ask_contact') {
-            // Guest typed into the free-text input while the credential form is shown;
-            // just remind them to use the dedicated fields.
-            botAddMessage('bot', L('Please use the Name and Phone fields below to identify yourself.', 'يرجى استخدام حقلَي الاسم والهاتف أدناه للتعريف بنفسك.'));
-            showBotCredentialForm();
-            return;
-        }
 
         if (botStep === 'menu') { botIntentReply(text); return; }
 
         if (botStep === 'await_issue') {
             const chat = createCsChat({ name: botName, phone: botPhone, topic: text, userId: botMatchedUserId });
             if (!chat) {
-                botAddMessage('bot', L('Sorry, no customer service agent is available right now. Please try again later or use the Contact Us page.', 'عذراً، لا يتوفر وكيل خدمة عملاء حالياً. يرجى المحاولة لاحقاً أو استخدام صفحة تواصل معنا.'));
+                botAddMessage('bot', L('No agent is available right now. You can call, email or use WhatsApp.', 'لا يوجد موظف متاح الآن. يمكنك الاتصال أو استخدام واتساب أو البريد الإلكتروني.'));
+                openSupportLinks();
                 showBotMainMenu();
                 return;
             }
@@ -13041,10 +12712,10 @@ function botDismissNudge() {
         const d = document.querySelector('#contactBotBtn .bot-dot'); if (d) d.remove();
     }
 
-    function botOpenInsurance() {
+    function botOpenWarranty() {
         const panel = document.getElementById('contactBotPanel');
         if (panel) panel.classList.add('hidden');
-        if (typeof openInsuranceModal === 'function') openInsuranceModal();
+        if (typeof openWarrantyModal === 'function') openWarrantyModal();
     }
 
     function botOrderStatus(refRaw) {
@@ -13066,6 +12737,7 @@ function botDismissNudge() {
 
     // Free-text understanding (English + Arabic keywords) for the main-menu step.
     function botIntentReply(text) {
+        if (nonAcView()) { openSupportLinks(); return; }
         const s = String(text).toLowerCase();
         const w = re => re.test(s);
         const egp = t('egp_symbol', 'EGP');
@@ -13076,18 +12748,18 @@ function botDismissNudge() {
         if (ref) { botOrderStatus(ref[0]); botShowMenu([more, cs]); return; }
 
         if (w(/\b(hi|hello|hey|hola)\b|مرحب|أهلا|اهلا|السلام|صباح|مساء/)) {
-            botAddMessage('bot', `${L('Hi', 'أهلاً')} ${escapeHtml(botName || '')} 👋 ${L('Ask me about prices, repairs, insurance, or send an order number to check its status.', 'اسألني عن الأسعار أو الصيانة أو التأمين، أو أرسل رقم الطلب لمعرفة حالته.')}`);
+            botAddMessage('bot', `${L('Hi', 'أهلاً')} ${escapeHtml(botName || '')} 👋 ${L('Ask me about prices, repairs, warranty, or send an order number to check its status.', 'اسألني عن الأسعار أو الصيانة أو الضمان، أو أرسل رقم الطلب لمعرفة حالته.')}`);
             showBotMainMenu(); return;
         }
         if (w(/\b(thanks|thank you|thx)\b|شكر/)) {
             botAddMessage('bot', L("You're welcome! 😊 Anything else I can help with?", 'على الرحب والسعة! 😊 هل تحتاج شيئاً آخر؟'));
             showBotMainMenu(); return;
         }
-        if (w(/instapay|insta pay|vodafone|فودافون|انستا|إنستا|pay|دفع|ادفع/) && !w(/insur|تأمين|تامين/)) { botFaq('pay'); return; }
+        if (w(/instapay|insta pay|vodafone|فودافون|انستا|إنستا|pay|دفع|ادفع/) && !w(/warrant|ضمان/)) { botFaq('pay'); return; }
         if (w(/track|status|my order|طلباتي|حالة|تتبع/)) { botFaq('track'); return; }
-        if (w(/insur|warrant|تأمين|تامين|ضمان/)) {
-            botAddMessage('bot', `🛡️ ${L('Cooling Art Protection Insurance covers breakdowns, electrical failures and Freon leaks for <strong>100 EGP / month</strong>, paid by InstaPay or Vodafone Cash.', 'تأمين كولينج آرت يغطي الأعطال والمشاكل الكهربائية وتسريب الفريون مقابل <strong>100 جنيه شهرياً</strong> عبر إنستاباي أو فودافون كاش.')}`);
-            botShowMenu([{ icon: 'fa-shield-heart', label: L('Open insurance plan', 'فتح خطة التأمين'), action: 'botOpenInsurance()' }, more, cs]); return;
+        if (w(/warrant|ضمان/)) {
+            botAddMessage('bot', `🛡️ ${L('PROMEX Warranty covers breakdowns, electrical failures and Freon leaks for <strong>100 EGP / month</strong>, paid by InstaPay or Vodafone Cash.', 'ضمان PROMEX يغطي الأعطال والمشاكل الكهربائية وتسريب الفريون مقابل <strong>100 جنيه شهرياً</strong> عبر إنستاباي أو فودافون كاش.')}`);
+            botShowMenu([{ icon: 'fa-shield-heart', label: L('Open warranty plan', 'فتح خطة الضمان'), action: 'botOpenWarranty()' }, more, cs]); return;
         }
         if (w(/price|cost|how much|cheap|offer|سعر|اسعار|أسعار|بكام|كام|تكلف|عرض/)) {
             const pl = state.products.slice(0, 3).map(p => `• ${escapeHtml(p.name)} — <strong>${Number(p.price).toLocaleString()} ${egp}</strong>`).join('<br>');
@@ -13098,9 +12770,8 @@ function botDismissNudge() {
         if (w(/repair|fix|freon|leak|broken|noise|not cooling|maint|technic|صيان|تصليح|عطل|فريون|تسريب|خربان|مش بيبرد|فني/)) { botTopic('repairs'); return; }
         if (w(/\b(buy|order|ac|unit|product|catalog)\b|تكييف|شراء|اشتري|اطلب|منتج|جهاز/)) { botTopic('orders'); return; }
         if (w(/contact|phone|call|whatsapp|email|number|hotline|تواصل|تليفون|هاتف|رقم|اتصال|واتس|ايميل|بريد/)) {
-            const c = (typeof loadContactInfo === 'function') ? loadContactInfo() : { email: '', phone: '', whatsapp: '' };
-            botAddMessage('bot', `📞 <strong>${escapeHtml(c.phone)}</strong><br>💬 WhatsApp: <strong>${escapeHtml(c.whatsapp)}</strong><br>✉️ ${escapeHtml(c.email)}`);
-            botShowMenu([{ icon: 'fa-address-book', label: L('Open Contact page', 'فتح صفحة التواصل'), action: 'botNavigate("contact")' }, more, cs]); return;
+            openSupportLinks();
+            return;
         }
         if (w(/area|where|deliver|zone|cover|منطقة|مناطق|توصيل|فين|تغطية/)) {
             const names = (state.areas || []).map(a => escapeHtml(state.currentLang === 'ar' && a.nameAr ? a.nameAr : a.name)).join('، ');
@@ -13109,19 +12780,22 @@ function botDismissNudge() {
         }
         if (w(/agent|human|person|support|someone|complain|موظف|خدمة العملاء|شكوى|حد يكلمني/)) { botTopic('cs'); return; }
 
-        botAddMessage('bot', L("I didn't quite get that 🤔 Try: <em>prices</em>, <em>repair</em>, <em>insurance</em>, <em>contact</em>, or an order number like ORD-…", 'لم أفهم تماماً 🤔 جرّب: <em>الأسعار</em> أو <em>صيانة</em> أو <em>تأمين</em> أو <em>تواصل</em> أو رقم طلب مثل ORD-…'));
+        botAddMessage('bot', L("I didn't quite get that 🤔 Try: <em>prices</em>, <em>repair</em>, <em>warranty</em>, <em>contact</em>, or an order number like ORD-…", 'لم أفهم تماماً 🤔 جرّب: <em>الأسعار</em> أو <em>صيانة</em> أو <em>ضمان</em> أو <em>تواصل</em> أو رقم طلب مثل ORD-…'));
         showBotMainMenu();
     }
 
     function showBotMainMenu() {
         botStep = 'menu';
-        showBotCredentialForm(false); // hide credential form if still showing
+        if (nonAcView()) {
+            botShowMenu([{icon:'fa-map',label:L('Service areas & contact','مناطق الخدمة والتواصل'),action:'botFaq("areas")'}]);
+            return;
+        }
         botShowMenu([
-            { icon: 'fa-box', label: L('Orders — browse AC units', 'الطلبات — تصفح أجهزة التكييف'), action: 'botTopic("orders")' },
+            { icon: 'fa-box', label: L('Orders — browse products', 'الطلبات — تصفح المنتجات'), action: 'botTopic("orders")' },
             { icon: 'fa-screwdriver-wrench', label: L('Repairs — book a technical fix', 'الصيانة — حجز خدمة فنية'), action: 'botTopic("repairs")' },
-            { icon: 'fa-shield-heart', label: L('Insurance — plan & payment', 'التأمين — الخطة والدفع'), action: 'botFaq("ins")' },
+            { icon: 'fa-shield-heart', label: L('Warranty — plan & payment', 'الضمان — الخطة والدفع'), action: 'botFaq("ins")' },
             { icon: 'fa-wallet', label: L('Payment — InstaPay / Vodafone', 'الدفع — انستا باي / فودافون'), action: 'botFaq("pay")' },
-            { icon: 'fa-location-dot', label: L('Track my orders & payments', 'تتبع طلباتي ومدفوعاتي'), action: 'botFaq("track")' },
+            ...(state.currentUser?.role === 'hr' ? [] : [{ icon:'fa-location-dot',label:L('Track my orders & payments','تتبع طلباتي ومدفوعاتي'), action:'botFaq("track")' }]),
             { icon: 'fa-map', label: L('Service areas & contact', 'مناطق الخدمة والتواصل'), action: 'botFaq("areas")' },
             { icon: 'fa-headset', label: L('Talk to Customer Service', 'التحدث إلى خدمة العملاء'), action: 'botTopic("cs")' }
         ]);
@@ -13137,15 +12811,15 @@ function botDismissNudge() {
         const c = (icon, en, ar, action) => ({ icon, label: L(en, ar), action });
         const insNum = 'coolingart@instapay', vfNum = '010 9876 5432';
         const T = {
-            ins: () => { say('🛡️ Cooling Art Protection Insurance — what would you like to know?', '🛡️ تأمين كولينج آرت — عن ماذا تريد أن تسأل؟');
-                botShowMenu([c('fa-circle-check', 'What is covered?', 'ماذا يغطي؟', 'botFaq("ins_cover")'), c('fa-coins', 'Price & how to pay', 'السعر وطريقة الدفع', 'botFaq("ins_pay")'), c('fa-shield-heart', 'Pay my insurance now', 'ادفع تأميني الآن', 'botOpenInsurance()'), back]); },
+            ins: () => { say('🛡️ PROMEX Warranty — what would you like to know?', '🛡️ ضمان PROMEX — عن ماذا تريد أن تسأل؟');
+                botShowMenu([c('fa-circle-check', 'What is covered?', 'ماذا يغطي؟', 'botFaq("ins_cover")'), c('fa-coins', 'Price & how to pay', 'السعر وطريقة الدفع', 'botFaq("ins_pay")'), c('fa-shield-heart', 'Pay my warranty now', 'ادفع ضماني الآن', 'botOpenWarranty()'), back]); },
             ins_cover: () => { say('Covered: breakdowns, electrical failures and Freon leaks for your registered AC unit, as long as the monthly payment is approved.', 'يشمل: الأعطال والمشاكل الكهربائية وتسريب الفريون للوحدة المسجلة، طالما تمت الموافقة على الدفعة الشهرية.');
-                botShowMenu([c('fa-coins', 'Price & how to pay', 'السعر وطريقة الدفع', 'botFaq("ins_pay")'), c('fa-shield-heart', 'Pay my insurance now', 'ادفع تأميني الآن', 'botOpenInsurance()'), back]); },
-            ins_pay: () => { say(`Insurance costs <strong>100 ${egp} / month</strong>. Pay by InstaPay (<strong>${insNum}</strong>) or Vodafone Cash (<strong>${vfNum}</strong>), then enter the transaction reference. It shows as <strong>Pending</strong> in your dashboard until the admin approves it.`, `التأمين <strong>100 جنيه / شهر</strong>. ادفع عبر انستا باي (<strong>${insNum}</strong>) أو فودافون كاش (<strong>${vfNum}</strong>) ثم اكتب رقم العملية. تظهر <strong>بانتظار الموافقة</strong> في لوحتك حتى يوافق المسؤول.`);
-                botShowMenu([c('fa-shield-heart', 'Pay my insurance now', 'ادفع تأميني الآن', 'botOpenInsurance()'), c('fa-clock', 'How long is approval?', 'كم تستغرق الموافقة؟', 'botFaq("pay_time")'), back]); },
+                botShowMenu([c('fa-coins', 'Price & how to pay', 'السعر وطريقة الدفع', 'botFaq("ins_pay")'), c('fa-shield-heart', 'Pay my warranty now', 'ادفع ضماني الآن', 'botOpenWarranty()'), back]); },
+            ins_pay: () => { say(`Warranty costs <strong>100 ${egp} / month</strong>. Pay by InstaPay (<strong>${insNum}</strong>) or Vodafone Cash (<strong>${vfNum}</strong>), then enter the transaction reference. It shows as <strong>Pending</strong> in your dashboard until the admin approves it.`, `الضمان <strong>100 جنيه / شهر</strong>. ادفع عبر انستا باي (<strong>${insNum}</strong>) أو فودافون كاش (<strong>${vfNum}</strong>) ثم اكتب رقم العملية. تظهر <strong>بانتظار الموافقة</strong> في لوحتك حتى يوافق المسؤول.`);
+                botShowMenu([c('fa-shield-heart', 'Pay my warranty now', 'ادفع ضماني الآن', 'botOpenWarranty()'), c('fa-clock', 'How long is approval?', 'كم تستغرق الموافقة؟', 'botFaq("pay_time")'), back]); },
             pay: () => { say('💳 Which payment method do you need help with?', '💳 أي طريقة دفع تريد المساعدة بها؟');
                 botShowMenu([c('fa-building-columns', 'InstaPay steps', 'خطوات انستا باي', 'botFaq("pay_insta")'), c('fa-mobile-screen', 'Vodafone Cash steps', 'خطوات فودافون كاش', 'botFaq("pay_voda")'), c('fa-clock', 'How long is approval?', 'كم تستغرق الموافقة؟', 'botFaq("pay_time")'), c('fa-money-bill-wave', 'Pay the technician (repair)', 'الدفع للفني (الصيانة)', 'botFaq("pay_tech")'), back]); },
-            pay_insta: () => { say(`1) Transfer the amount to <strong>${insNum}</strong>.<br>2) Copy the transaction reference.<br>3) Paste it in the order / insurance form and submit.<br>Status stays <strong>Pending</strong> until approved.`, `1) حوّل المبلغ إلى <strong>${insNum}</strong>.<br>2) انسخ رقم العملية.<br>3) ألصقه في نموذج الطلب / التأمين وأرسل.<br>تبقى الحالة <strong>بانتظار الموافقة</strong> حتى تتم الموافقة.`);
+            pay_insta: () => { say(`1) Transfer the amount to <strong>${insNum}</strong>.<br>2) Copy the transaction reference.<br>3) Paste it in the order / warranty form and submit.<br>Status stays <strong>Pending</strong> until approved.`, `1) حوّل المبلغ إلى <strong>${insNum}</strong>.<br>2) انسخ رقم العملية.<br>3) ألصقه في نموذج الطلب / الضمان وأرسل.<br>تبقى الحالة <strong>بانتظار الموافقة</strong> حتى تتم الموافقة.`);
                 botShowMenu([c('fa-location-dot', 'Track my payments', 'تتبع مدفوعاتي', 'botFaq("track")'), c('fa-wallet', 'Other payment help', 'مساعدة أخرى في الدفع', 'botFaq("pay")'), back]); },
             pay_voda: () => { say(`1) Send the amount to <strong>${vfNum}</strong>.<br>2) Enter your 11-digit sender phone number in the form.<br>3) Submit — status is <strong>Pending</strong> until approved.`, `1) أرسل المبلغ إلى <strong>${vfNum}</strong>.<br>2) اكتب رقم هاتفك المرسل (11 رقماً) في النموذج.<br>3) أرسل — الحالة <strong>بانتظار الموافقة</strong> حتى تتم الموافقة.`);
                 botShowMenu([c('fa-location-dot', 'Track my payments', 'تتبع مدفوعاتي', 'botFaq("track")'), c('fa-wallet', 'Other payment help', 'مساعدة أخرى في الدفع', 'botFaq("pay")'), back]); },
@@ -13156,14 +12830,15 @@ function botDismissNudge() {
             track: () => {
                 if (!state.currentUser) { say('Please log in first to see your orders and payments.', 'يرجى تسجيل الدخول أولاً لعرض طلباتك ومدفوعاتك.'); botShowMenu([back, cs]); return; }
                 const mine = (state.orders || []).filter(o => String(o.username || '').toLowerCase() === state.currentUser.username.toLowerCase()).slice(0, 5);
+
                 if (!mine.length) { say('You have no orders yet.', 'ليس لديك طلبات بعد.'); botShowMenu([c('fa-box', 'Browse AC units', 'تصفح الأجهزة', 'botNavigate("products")'), c('fa-screwdriver-wrench', 'Book a repair', 'احجز صيانة', 'botNavigate("tech-fix")'), back]); return; }
-                const payTxt = o => { let st = ''; if (o.type === 'Insurance') st = o.status === 'Approved' ? 'approved' : o.status === 'Rejected' ? 'rejected' : 'pending'; else if (o.type === 'Tech Fix Service') { const k = getLinkedTaskForOrder(o.id); st = k && Number(k.amountReceived) > 0 ? k.paymentStatus : ''; } else st = o.paymentStatus; if (!st || st === 'none') return ''; return ' · ' + ({ pending: L('Payment pending', 'الدفع بانتظار الموافقة'), approved: L('Payment approved', 'تمت الموافقة على الدفع'), rejected: L('Payment rejected', 'تم رفض الدفع') }[st] || ''); };
+                const payTxt = o => { let st = ''; if (o.type === 'Warranty') st = o.status === 'Approved' ? 'approved' : o.status === 'Rejected' ? 'rejected' : 'pending'; else if (o.type === 'Tech Fix Service') { const k = getLinkedTaskForOrder(o.id); st = k && Number(k.amountReceived) > 0 ? k.paymentStatus : ''; } else st = o.paymentStatus; if (!st || st === 'none') return ''; return ' · ' + ({ pending: L('Payment pending', 'الدفع بانتظار الموافقة'), approved: L('Payment approved', 'تمت الموافقة على الدفع'), rejected: L('Payment rejected', 'تم رفض الدفع') }[st] || ''); };
                 botAddMessage('bot', `${L('Your latest orders:', 'آخر طلباتك:')}<br>` + mine.map(o => `• <strong>${escapeHtml(o.id)}</strong> — ${escapeHtml(o.itemTitle || '')}<br>&nbsp;&nbsp;${escapeHtml(o.status || '—')}${payTxt(o)}`).join('<br>'));
                 botShowMenu([c('fa-id-card', 'Open my dashboard', 'افتح لوحتي', 'botNavigate("customer-dashboard")'), back, cs]); },
             areas: () => { const names = (state.areas || []).map(a => escapeHtml(state.currentLang === 'ar' && a.nameAr ? a.nameAr : a.name)).join('، ');
-                const ct = (typeof loadContactInfo === 'function') ? loadContactInfo() : { email: '', phone: '', whatsapp: '' };
-                botAddMessage('bot', `${names ? '📍 ' + L('We serve:', 'نخدم:') + ' ' + names + '<br><br>' : ''}📞 <strong>${escapeHtml(ct.phone)}</strong><br>💬 WhatsApp: <strong>${escapeHtml(ct.whatsapp)}</strong><br>✉️ ${escapeHtml(ct.email)}`);
-                botShowMenu([c('fa-address-book', 'Open Contact page', 'افتح صفحة التواصل', 'botNavigate("contact")'), cs, back]); },
+                openSupportLinks();
+                if (names) botAddMessage('bot', L('Service areas','مناطق الخدمة') + ' · ' + names);
+                botShowMenu([cs, back]); },
             rep_book: () => { say('Booking a repair: 1) open Repairs, 2) pick the service, 3) choose your area and the unit to check, 4) confirm. A technician is dispatched, and you pay after the job.', 'حجز صيانة: 1) افتح الصيانة، 2) اختر الخدمة، 3) اختر منطقتك والوحدة المطلوب فحصها، 4) أكّد. يتم إرسال فني وتدفع بعد إنجاز العمل.');
                 botShowMenu([c('fa-screwdriver-wrench', 'Open Repairs page', 'افتح صفحة الصيانة', 'botNavigate("tech-fix")'), c('fa-wallet', 'Payment help', 'مساعدة الدفع', 'botFaq("pay")'), back]); },
             rep_prices: () => { const items = state.services.slice(0, 5).map(x => `• ${escapeHtml(x.name)} — <strong>${Number(x.price).toLocaleString()} ${egp}</strong>`).join('<br>');
@@ -13175,79 +12850,6 @@ function botDismissNudge() {
         (T[key] || T.pay)();
     }
     window.botFaq = botFaq;
-
-    // Shows (or hides) the two-field credential form inside the bot panel.
-    // When show=true (default), renders name + phone inputs with a Submit button
-    // into #chatBotMenu so it sits above the message input naturally.
-    function showBotCredentialForm(show = true) {
-        const menu = document.getElementById('chatBotMenu');
-        if (!menu) return;
-        if (!show) {
-            if (!menu.querySelector('.bot-cred-form')) return; // not showing
-            menu.classList.add('hidden');
-            menu.innerHTML = '';
-            return;
-        }
-        menu.innerHTML = `
-        <div class="bot-cred-form space-y-2">
-            <input type="text" id="botCredName" autocomplete="name" maxlength="60"
-                placeholder="${L('Your full name', 'اسمك الكامل')}"
-                class="w-full bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2.5 text-xs focus:outline-none focus:ring-2 focus:ring-sky-500">
-            <input type="tel" id="botCredPhone" autocomplete="tel" maxlength="20"
-                placeholder="${L('Phone number (e.g. 01012345678)', 'رقم الهاتف (مثال: 01012345678)')}"
-                class="w-full bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2.5 text-xs focus:outline-none focus:ring-2 focus:ring-sky-500">
-            <button type="button" onclick="submitBotCredentials()"
-                class="w-full bg-sky-500 hover:bg-sky-600 text-white font-bold rounded-xl py-2.5 text-xs transition">
-                ${L('Continue', 'متابعة')} <i class="fa-solid fa-arrow-right ms-1"></i>
-            </button>
-            <button type="button" onclick="botOpenSignup()"
-                class="w-full text-xs text-sky-500 hover:underline text-center">
-                ${L("Don't have an account? Sign up", 'ليس لديك حساب؟ إنشاء حساب')}
-            </button>
-        </div>`;
-        menu.classList.remove('hidden');
-        document.getElementById('botCredName')?.focus();
-    }
-
-    // Called when the guest presses Continue in the credential form.
-    function submitBotCredentials() {
-        const nameVal = (document.getElementById('botCredName')?.value || '').trim();
-        const phoneVal = (document.getElementById('botCredPhone')?.value || '').replace(/[\s-]/g, '');
-
-        if (!nameVal) {
-            document.getElementById('botCredName')?.focus();
-            botAddMessage('bot', L('Please enter your name.', 'يرجى إدخال اسمك.'));
-            return;
-        }
-        if (!phoneVal || phoneVal.length < 10) {
-            document.getElementById('botCredPhone')?.focus();
-            botAddMessage('bot', L('Please enter a valid phone number.', 'يرجى إدخال رقم هاتف صحيح.'));
-            return;
-        }
-
-        // Echo the submission as a user bubble
-        botAddMessage('user', `${nameVal} — ${phoneVal}`);
-
-        const matched = findRegisteredUserByName(nameVal);
-        if (!matched) {
-            botAddMessage('bot', `${L('Sorry, we couldn\'t find', 'عذراً، لم نتمكن من العثور على')} <strong>${escapeHtml(nameVal)}</strong> ${L('in our registered customers. Please check the name as it appears on your account, or sign up below.', 'ضمن عملائنا المسجلين. يرجى التحقق من الاسم كما هو مسجل في حسابك، أو أنشئ حساباً أدناه.')}`);
-            showBotCredentialForm(); // keep form visible
-            return;
-        }
-
-        botMatchedUserId = matched.id;
-        botName = matched.name;
-        botPhone = phoneVal;
-        // Their chat is still open: continue it (only when the typed phone is the one on the chat or the account).
-        const openChat = csFindOpenChatFor(matched.id);
-        if (openChat && [openChat.customerPhone, matched.phone, matched.contactPhone, matched.whatsapp].some(x => botSamePhone(phoneVal, x))) {
-            botResumeChat(openChat);
-            return;
-        }
-        botStep = 'menu';
-        botAddMessage('bot', `${L('Nice to meet you', 'سعيد بمعرفتك')} <strong>${escapeHtml(botName)}</strong>! ${L('What do you need help with?', 'بم يمكنني مساعدتك؟')}`);
-        showBotMainMenu();
-    }
 
     // Called whenever the auth state changes (login or logout) to reset the bot
     // so it reflects the new session state cleanly.
@@ -13264,6 +12866,11 @@ function botDismissNudge() {
             // panel is closed — just prime the state so next open is fresh
             botStep = 'closed';
         }
+    }
+
+    function botNavigateToLogin() {
+        document.getElementById('contactBotPanel')?.classList.add('hidden');
+        openAuthModal();
     }
 
     function botTopic(topic) {
@@ -13289,6 +12896,12 @@ function botDismissNudge() {
                 { icon: 'fa-list', label: L('Main menu', 'القائمة الرئيسية'), action: 'showBotMainMenu()' }
             ]);
         } else if (topic === 'cs') {
+            if (!state.currentUser) {
+                botAddMessage('bot', L('Sign in to chat with customer service.', 'سجّل الدخول للتحدث مع خدمة العملاء.'));
+                botShowMenu([{icon:'fa-user',label:L('Sign in','تسجيل الدخول'),action:'botNavigateToLogin()'},
+                    {icon:'fa-list',label:L('Main menu','القائمة الرئيسية'),action:'showBotMainMenu()'}]);
+                return;
+            }
             botShowMenu([
                 {icon:'fa-snowflake', label:L('Air conditioning','التكييفات'),action:'startServiceChat("ac")'},
                 {icon:'fa-plug', label:L('Other appliances','الأجهزة الأخرى'),action:'startServiceChat("other")'}
@@ -13844,9 +13457,9 @@ function botDismissNudge() {
     window.csReplySubmit = csReplySubmit;
     window.closeCsChat = closeCsChat;
 
-    // ================= INSURANCE PAGE LOGIC =================
-    function populateInsuranceLocations() {
-        const select = document.getElementById('insuranceLocation');
+    // ================= WARRANTY PAGE LOGIC =================
+    function populateWarrantyLocations() {
+        const select = document.getElementById('warrantyLocation');
         if (!select) return;
         const currentVal = select.value;
         select.innerHTML = '';
@@ -13888,45 +13501,46 @@ function botDismissNudge() {
         }
     }
 
-    function submitInsurancePayment(e) {
+    function submitWarrantyPayment(e) {
         if (e && e.preventDefault) e.preventDefault();
+        if (cloud.section) { showToast(L('Please use a customer account.','يرجى استخدام حساب عميل.'),'info'); return; }
         if (!state.currentUser) {
-            showToast(state.currentLang === 'ar' ? 'يرجى تسجيل الدخول أولاً!' : 'Please login to process insurance payment!', 'error');
+            showToast(state.currentLang === 'ar' ? 'يرجى تسجيل الدخول أولاً!' : 'Please login to process warranty payment!', 'error');
             openAuthModal('login');
             return;
         }
 
-        const location = document.getElementById('insuranceLocation')?.value.trim() || '';
-        const unitRef = document.getElementById('insuranceUnitRef')?.value.trim() || '';
-        const txRef = document.getElementById('insuranceTxRef')?.value.trim() || '';
+        const location = document.getElementById('warrantyLocation')?.value.trim() || '';
+        const unitRef = document.getElementById('warrantyUnitRef')?.value.trim() || '';
+        const txRef = document.getElementById('warrantyTxRef')?.value.trim() || '';
 
-        const serialErr = document.getElementById('insuranceUnitRefError');
-        const serialErrText = document.getElementById('insuranceUnitRefErrorText');
+        const serialErr = document.getElementById('warrantyUnitRefError');
+        const serialErrText = document.getElementById('warrantyUnitRefErrorText');
         if (!unitRef) {
             if (serialErr && serialErrText) {
                 serialErrText.textContent = state.currentLang === 'ar' ? 'يرجى إدخال رقم الوحدة / السيريال' : 'Please enter unit reference or serial number';
                 serialErr.classList.remove('hidden');
             }
-            document.getElementById('insuranceUnitRef')?.focus();
+            document.getElementById('warrantyUnitRef')?.focus();
             return;
         }
 
-        const selectedGwElem = document.querySelector('input[name="insuranceGateway"]:checked');
+        const selectedGwElem = document.querySelector('input[name="warrantyGateway"]:checked');
         const selectedGw = selectedGwElem ? selectedGwElem.value : 'InstaPay';
         if (!txRef) {
-            const insErr = document.getElementById('insuranceTxRefError');
-            const insErrText = document.getElementById('insuranceTxRefErrorText');
+            const insErr = document.getElementById('warrantyTxRefError');
+            const insErrText = document.getElementById('warrantyTxRefErrorText');
             if (insErr && insErrText) {
                 insErrText.textContent = state.currentLang === 'ar' ? 'يرجى إدخال رقم مرجع المعاملة' : 'Please enter transaction reference number';
                 insErr.classList.remove('hidden');
             }
-            document.getElementById('insuranceTxRef')?.focus();
+            document.getElementById('warrantyTxRef')?.focus();
             return;
         }
 
-        const monthEl = document.getElementById('insuranceMonth');
-        const monthBox = document.getElementById('insuranceMonthBox');
-        const alreadyPending = getPendingInsuranceOrders().some(o => String(o.username || '').toLowerCase() === state.currentUser.username.toLowerCase());
+        const monthEl = document.getElementById('warrantyMonth');
+        const monthBox = document.getElementById('warrantyMonthBox');
+        const alreadyPending = getPendingWarrantyOrders().some(o => String(o.username || '').toLowerCase() === state.currentUser.username.toLowerCase());
         if (monthEl && monthBox && !monthBox.classList.contains('hidden') && !monthEl.value) {
             showToast(alreadyPending
                 ? L('Your payment is already waiting for admin approval.', 'دفعتك بانتظار موافقة المسؤول بالفعل.')
@@ -13934,58 +13548,58 @@ function botDismissNudge() {
             return;
         }
         const month = monthEl ? monthEl.value : '';
-        const duplicate = getPendingInsuranceOrders().some(o =>
+        const duplicate = getPendingWarrantyOrders().some(o =>
             String(o.username || '').toLowerCase() === state.currentUser.username.toLowerCase() &&
-            ((month && o.insuranceMonth === month) || o.transactionRef === txRef));
+            ((month && o.warrantyMonth === month) || o.transactionRef === txRef));
         if (duplicate) {
             showToast(L('This payment was already sent and is waiting for admin approval.', 'تم إرسال هذه الدفعة بالفعل وهي بانتظار موافقة المسؤول.'), 'info');
             return;
         }
 
-        // The payment is only a request until an admin approves it (see approveInsurance).
+        // The payment is only a request until an admin approves it (see approveWarranty).
         const newOrder = {
             id: createDateBasedId('INS'),
             orderRef: 'INS-' + Math.floor(100000 + Math.random() * 900000),
             user: state.currentUser.name || state.currentUser.username,
             username: state.currentUser.username,
-            itemTitle: `Protection Insurance (${unitRef})`,
+            itemTitle: `Warranty (${unitRef})`,
             amount: 100,
             gateway: selectedGw,
             transactionRef: txRef,
             status: 'Pending',
             date: getLocalDateString(),
             createdAt: new Date().toISOString(),
-            type: 'Insurance',
+            type: 'Warranty',
             location: location,
-            insuranceMonth: month,
-            insuranceUnitRef: unitRef,
-            insurancePaid: 'Waiting for admin approval'
+            warrantyMonth: month,
+            warrantyUnitRef: unitRef,
+            warrantyPaid: 'Waiting for admin approval'
         };
 
         state.allOrders.unshift(newOrder);
         saveState();
 
-        if (document.getElementById('insuranceUnitRef')) document.getElementById('insuranceUnitRef').value = '';
-        if (document.getElementById('insuranceTxRef')) document.getElementById('insuranceTxRef').value = '';
+        if (document.getElementById('warrantyUnitRef')) document.getElementById('warrantyUnitRef').value = '';
+        if (document.getElementById('warrantyTxRef')) document.getElementById('warrantyTxRef').value = '';
 
-        showToast(L('Payment sent. It will be added to your insurance once the admin approves it.', 'تم إرسال الدفعة. ستُضاف إلى تأمينك بعد موافقة المسؤول.'), 'success', 6000);
-        closeInsuranceModal();
+        showToast(L('Payment sent. It will be added to your warranty once the admin approves it.', 'تم إرسال الدفعة. ستُضاف إلى ضمانك بعد موافقة المسؤول.'), 'success', 6000);
+        closeWarrantyModal();
         navigateTo('customer-dashboard');
     }
 
-    function openInsuranceModal() {
-        const modal = document.getElementById('insuranceModal');
+    function openWarrantyModal() {
+        const modal = document.getElementById('warrantyModal');
         if (!modal) return;
-        const sel = document.getElementById('insuranceLocation');
+        const sel = document.getElementById('warrantyLocation');
         if (sel) sel.innerHTML = getLocationOptionsHtml();
-        try { populateInsuranceMonths(); } catch (e) { console.warn('[Insurance] month list failed', e); }
+        try { populateWarrantyMonths(); } catch (e) { console.warn('[Warranty] month list failed', e); }
         modal.classList.remove('hidden');
         document.body.style.overflow = 'hidden';
-        modal.onclick = function (e) { if (e.target === modal) closeInsuranceModal(); };
+        modal.onclick = function (e) { if (e.target === modal) closeWarrantyModal(); };
     }
 
-    function closeInsuranceModal() {
-        const modal = document.getElementById('insuranceModal');
+    function closeWarrantyModal() {
+        const modal = document.getElementById('warrantyModal');
         if (!modal) return;
         modal.classList.add('hidden');
         document.body.style.overflow = '';

@@ -6,6 +6,26 @@ const catalogKeys = ['ca_products','ca_services'];
 const applianceTypes = ['fridge','freezer','washer','heater','cooler'];
 const catalogFor = (store,section) => section === 'other' ? store.other_site : store.site;
 
+// Administrators can override the built-in copy. Apply the rename to those
+// public text fields too, without changing media URLs or payment addresses.
+function publicCopy(value) {
+    if (Array.isArray(value)) return value.map(publicCopy);
+    if (value && typeof value === 'object') return Object.fromEntries(
+        Object.entries(value).map(([key,v]) => [key,publicCopy(v)]));
+    if (typeof value !== 'string') return value;
+    return value.replace(/Cooling Art|كولينج [اآ]رت/gi,'PROMEX')
+        .replace(/(?:Protection )?Insurance\b/gi,'Warranty').replace(/تأمين(?: حماية)?/g,'ضمان');
+}
+function publishedText(out) {
+    if (out.ca_policies) out.ca_policies = publicCopy(out.ca_policies);
+    if (out.ca_services) out.ca_services = out.ca_services.map(s => {
+        const entry = {...s};
+        for (const k of ['name','desc','nameAr','descAr']) if (entry[k]) entry[k] = publicCopy(entry[k]);
+        return entry;
+    });
+    return out;
+}
+
 // Only published entries are combined on the customer-facing storefront.
 // Staff always receive the catalog of their active section.
 export function storefront(store) {
@@ -15,7 +35,7 @@ export function storefront(store) {
     }
     // Videos are returned with reviews, without uploader details.
     delete out.ca_about_videos;
-    return out;
+    return publishedText(out);
 }
 const listKeys = ['ca_orders','ca_tasks','ca_customer_folders','ca_custom_jobs','ca_import_ledger','ca_live_locations','ca_cs_chats'];
 const login = s => String(s || '').trim().toLowerCase();
@@ -30,6 +50,62 @@ const pick = (row,keys) => Object.fromEntries(keys.filter(k => Object.hasOwn(row
 const phone = s => String(s || '').replace(/\D/g,'').slice(-10);
 const matchesPhone = (u,f) => phone(f.phone).length >= 7 && [u.whatsapp,u.contactPhone].some(p => phone(p) === phone(f.phone));
 const profileFields = ['id','username','name','role','position','category','joinedDate','whatsapp','contactPhone','photo'];
+const imported = row => ['arabi','sheet'].includes(row?.source);
+const warrantyOrder = row => ['Insurance','Warranty'].includes(row?.type);
+const planOf = row => row?.warranty ?? row?.insurance;
+
+// Translate the previous storage format at the boundary. Old orders and plans
+// remain readable without a bulk rewrite or a second copy of the payment log.
+function warrantyFields(row) {
+    if (!row) return row;
+    const result = {...row};
+    for (const suffix of ['','Month','UnitRef','Paid']) {
+        if (!Object.hasOwn(result,'insurance'+suffix)) continue;
+        result['warranty'+suffix] ??= result['insurance'+suffix];
+        delete result['insurance'+suffix];
+    }
+    if (warrantyOrder(row)) {
+        result.type = 'Warranty';
+        if (result.itemTitle) result.itemTitle = String(result.itemTitle).replace(/^(?:Protection )?Insurance\b/i,'Warranty');
+    }
+    return result;
+}
+
+const cairoDate = new Intl.DateTimeFormat('en-CA',{timeZone:'Africa/Cairo',year:'numeric',month:'2-digit',day:'2-digit'});
+function dailyCollections(db,users) {
+    const totals = {};
+    function add(value,when) {
+        const amount = Number(value);
+        if (!(amount > 0) || !Number.isFinite(amount) || !when) return;
+        const parsed = new Date(when);
+        if (!Number.isFinite(parsed.getTime())) return;
+        const day = /^\d{4}-\d\d-\d\d$/.test(when) ? when : cairoDate.format(parsed);
+        totals[day] = (totals[day] || 0) + amount;
+    }
+    const repairs = new Set();
+    for (const o of db.ca_orders) {
+        if (o.type === 'Tech Fix Service') repairs.add(o.id);
+        if (warrantyOrder(o)) {
+            if (o.status === 'Approved') add(o.amount,o.approvedAt || o.date);
+        } else if (o.paymentStatus === 'approved') add(o.amount,o.paymentDecidedAt || o.date);
+    }
+    for (const t of db.ca_tasks) {
+        if (t.status === 'Done' && t.orderType === 'Tech Fix Service' && t.paymentStatus === 'approved' &&
+            (imported(t) || repairs.has(t.orderId))) add(t.amountReceived,t.paymentDecidedAt || t.completedDate);
+    }
+    const staff = new Set(users.filter(u => u.role !== 'customer').map(u => login(u.username)));
+    for (const folder of db.ca_customer_folders) {
+        const plan = planOf(folder);
+        for (const p of Object.values(plan?.payments || {})) {
+            if (p?.paid && p.via !== 'customer' && staff.has(login(p.by))) add(p.amount || plan.amount,p.paidAt || p.updatedAt);
+        }
+    }
+    return totals;
+}
+
+const financialField = key => /^(?:amount|payment|gateway|transaction|approved|rejected|receipt|warranty|insurance|revenue|collected|cash)/i.test(key);
+const operationalRow = row => Object.fromEntries(Object.entries(row).filter(([key]) => !financialField(key)));
+
 export function requireAccess(ok) {
     if (!ok) throw new Error('denied');
 }
@@ -129,6 +205,14 @@ function visible(u,section) {
     return u.role === 'customer' ? u.membership.includes(section) : belongs(u,section);
 }
 export function project(store,actor) {
+    const view = staffOrCustomerView(store,actor);
+    const out = view.data;
+    if (out.ca_orders) out.ca_orders = out.ca_orders.map(warrantyFields);
+    if (out.ca_customer_folders) out.ca_customer_folders = out.ca_customer_folders.map(warrantyFields);
+    return view;
+}
+
+function staffOrCustomerView(store,actor) {
     const {user,section} = actor;
     const profile = pick(user,profileFields);
     const view = {profile, section, canSwitch:user.access === 'both', data:{}};
@@ -146,9 +230,9 @@ export function project(store,actor) {
             out.ca_cs_chats.push(...db.ca_cs_chats.filter(c => c.customerUserId === user.id).map(c => ({...c,serviceSection:s})));
             if (s === 'ac') {
                 out.ca_customer_folders = db.ca_customer_folders.filter(f => user.membership.includes('ac') &&
-                    matchesPhone(user,f) && f.insurance && (f.accountId === user.id ||
-                        orders.some(o => o.type === 'Insurance' && o.status === 'Approved')))
-                    .map(f => pick(f,['id','phone','insurance','name']));
+                    matchesPhone(user,f) && planOf(f) && (f.accountId === user.id ||
+                        orders.some(o => warrantyOrder(o) && o.status === 'Approved')))
+                    .map(f => pick(f,['id','phone','insurance','warranty','name']));
                 if (db.ca_areas) out.ca_areas = db.ca_areas;
             }
         }
@@ -156,11 +240,19 @@ export function project(store,actor) {
         return view;
     }
     const db = store[section];
-    Object.assign(out,pick(catalogFor(store,section) || {},publicKeys));
+    Object.assign(out,publishedText(pick(catalogFor(store,section) || {},publicKeys)));
     out.ca_users = store.directory.filter(u => visible(u,section) && (manager(user) || u.role !== 'customer')).map(u => ({
         ...pick(u,profileFields), ...(editableAccount(actor,u) ? {manageable:true} : {})
     }));
-    if (manager(user)) {
+    if (user.role === 'hr') {
+        Object.assign(out,pick(db,['ca_areas','ca_cs_chats','ca_live_locations','ca_import_ledger']));
+        out.ca_daily_collections = dailyCollections(db,out.ca_users);
+        out.ca_orders = db.ca_orders.filter(o => !warrantyOrder(o)).map(operationalRow);
+        out.ca_tasks = db.ca_tasks.map(operationalRow);
+        out.ca_customer_folders = db.ca_customer_folders.map(f => ({
+            ...operationalRow(f), ...(planOf(f)?.startMonth ? {coverageStart:planOf(f).startMonth} : {})
+        }));
+    } else if (admin(user)) {
         Object.assign(out,pick(db,[...listKeys,'ca_areas','ca_revenue_reset_baseline']));
     } else if (worker(user)) {
         out.ca_tasks = db.ca_tasks.filter(t => linked(t,user));
@@ -173,6 +265,8 @@ export function project(store,actor) {
 
 function patchList(rows,delta,convert) {
     const map = byId(rows);
+    const ids = [...delta.remove,...delta.put.map(item => item.id)];
+    requireAccess(ids.length === new Set(ids).size);
     for (const id of delta.remove) {
         requireAccess(map.has(id));
         convert(null,map.get(id));
@@ -243,8 +337,8 @@ function changeCustomer(store,user,key,item,old,db) {
             return {...old,customerFeedback:{...pick(fb,['status','rating','message']),submittedAt:new Date().toISOString()}};
         }
         requireAccess(!item.customerFeedback);
-        requireAccess(['Product','Tech Fix Service','Insurance'].includes(item.type));
-        requireAccess(item.type !== 'Insurance' || db.name === 'ac');
+        requireAccess(['Product','Tech Fix Service','Warranty'].includes(item.type));
+        requireAccess(!warrantyOrder(item) || db.name === 'ac');
         if (item.catalogId || (item.type === 'Product' && db.name === 'other')) {
             const product = item.type === 'Product';
             const list = catalogFor(store,db.name)[product ? 'ca_products' : 'ca_services'];
@@ -258,7 +352,7 @@ function changeCustomer(store,user,key,item,old,db) {
         if (item.type === 'Tech Fix Service' && db.ca_areas) requireAccess(db.ca_areas.some(a => a.name === item.location));
         if (!user.membership.includes(db.name)) user.membership.push(db.name);
         return {...item,userId:user.id,username:user.username,paymentStatus:item.type === 'Tech Fix Service' ? 'none' : 'pending',
-            status:item.type === 'Insurance' ? 'Pending' : item.type === 'Product' ? 'Pending Dispatch' : 'Inspection Requested'};
+            status:warrantyOrder(item) ? 'Pending' : item.type === 'Product' ? 'Pending Dispatch' : 'Inspection Requested'};
     }
     if (key === 'ca_tasks') {
         const order = db.ca_orders.find(o => o.id === item.orderId);
@@ -303,6 +397,10 @@ function changeWorker(db,user,key,item,old) {
 
 function validateTask(db,directory,item,old) {
     if (!item) return;
+    if (item.arabiDisposition || old?.arabiDisposition) {
+        requireAccess(!item.arabiDisposition || ['arabiWithdrawn','arabiRequested'].includes(item.arabiDisposition));
+        requireAccess(item.status === 'Open' && !item.assignedTo && !item.assistantTo && !item.delay && !item.acceptedBy);
+    }
     requireAccess(sectionOf(item) === db.name);
     if (item.orderId && item.orderId !== old?.orderId) requireAccess(db.ca_orders.some(o => o.id === item.orderId));
     if (item.parentTaskId && item.parentTaskId !== old?.parentTaskId) requireAccess(db.ca_tasks.some(t => t.id === item.parentTaskId));
@@ -312,8 +410,103 @@ function validateTask(db,directory,item,old) {
     }
 }
 
+// Assignment is shared. Import ownership is server-stamped on the root job,
+// inherited by handoffs, and never inferred from a filename or display name.
+const importFields = ['uploadedById','uploadId','uploadName','arabiBatch','arabiRow'];
+function stampImport(db,user,item,old) {
+    if (!item) return;
+    const parent = item.parentTaskId && db.ca_tasks.find(t => t.id === item.parentTaskId);
+    if (old) requireAccess(old.source === item.source && old.parentTaskId === item.parentTaskId);
+    if (parent) requireAccess(item.source === parent.source && item.orderId === parent.orderId);
+    if (old || parent || !imported(item)) {
+        const source = old || parent;
+        for (const key of importFields) {
+            if (source && Object.hasOwn(source,key)) item[key] = source[key];
+            else delete item[key];
+        }
+    } else {
+        requireAccess(manager(user) && !item.orderId && typeof item.uploadId === 'string' &&
+            /^[\w-]{8,100}$/.test(item.uploadId) && typeof item.uploadName === 'string' && item.uploadName.length <= 255);
+        item.uploadedById = user.id;
+    }
+}
+
+function csEditContext(db,changes,user) {
+    const tasks = byId(db.ca_tasks);
+    const removed = new Set(changes.ca_tasks?.remove || []);
+    for (const id of removed) {
+        const task = tasks.get(id);
+        requireAccess(imported(task) && task.uploadedById === user.id &&
+            (!task.parentTaskId || removed.has(task.parentTaskId)));
+    }
+    for (const task of tasks.values()) {
+        if (removed.has(task.parentTaskId)) requireAccess(removed.has(task.id));
+    }
+    const newRows = new Set((changes.ca_tasks?.put || []).filter(t => !tasks.has(t.id)).map(t => t.id));
+    return {removed,newRows,tasks};
+}
+
+function csEdit(key,item,old,ctx) {
+    const {removed,newRows,tasks} = ctx;
+    if (key === 'ca_cs_chats') return item;
+    if (key === 'ca_import_ledger') {
+        if (!item) {
+            requireAccess(old.taskId && removed.has(old.taskId) && old.id.startsWith('intake:'));
+            return null;
+        }
+        requireAccess(!old);
+        if (item.id.startsWith('removed-arabi:')) requireAccess(removed.has(item.id.slice('removed-arabi:'.length)));
+        else requireAccess(/^(arabi|intake):/.test(item.id) && newRows.has(item.taskId));
+        return pick(item,['id','taskId']);
+    }
+    if (key === 'ca_customer_folders') {
+        // Shared folders can gain history, but only entries from the deleted
+        // upload may be removed. Never let a CS write replace a warranty.
+        const history = item?.history || [];
+        const previous = old?.history || [];
+        const live = previous.filter(h => !removed.has(h.taskId));
+        if (!item) {
+            requireAccess(!planOf(old) && !old.accountId && old.source !== 'account' &&
+                !live.length && previous.length > 0);
+            return null;
+        }
+        requireAccess(!Object.keys(item).some(financialField));
+        const existing = new Set(live.map(h => JSON.stringify(h)));
+        for (const h of history) requireAccess(existing.delete(JSON.stringify(h)) || newRows.has(h.taskId) ||
+            (tasks.get(h.taskId)?.source === 'arabi' && !removed.has(h.taskId)));
+        requireAccess(!existing.size);
+        const fields = pick(item,['id','key','name','phone','address','areaCode','source','createdAt','history','tags']);
+        if (old) {
+            for (const k of ['name','phone','address','areaCode','createdAt']) if (old[k]) fields[k] = old[k];
+        }
+        return {...old,...fields};
+    }
+    if (key === 'ca_tasks' && !item && removed.has(old.id)) return null;
+    requireAccess(item && !Object.keys(item).some(financialField));
+    if (key === 'ca_orders') {
+        requireAccess(old && !warrantyOrder(old) && old.type === item.type &&
+            (item.status === old.status || ['Inspection Requested','Pending Dispatch','In Progress','On The Way'].includes(item.status)));
+        return {...old,...pick(item,['areaCode','status','completedAt'])};
+    }
+    requireAccess(key === 'ca_tasks');
+    if (!old) {
+        requireAccess(imported(item) && !item.parentTaskId && item.status === 'Open' && item.orderType === 'Tech Fix Service');
+        return item;
+    }
+    requireAccess(importFields.every(k => item[k] === old[k]) &&
+        item.source === old.source && item.parentTaskId === old.parentTaskId && item.orderId === old.orderId &&
+        (item.status === old.status || item.status === 'Open'));
+    // Preserve the private fields omitted from the CS snapshot and the original spreadsheet data.
+    const allowed = ['assignedTo','assistantTo','assignedBy','assistantBy','assignedAt','unassignedSince',
+        'acceptedAt','acceptedBy','acceptedLocation','completedAt','completedDate','handedOff','handedOffTo',
+        'status','delay','areaCode','arabiDisposition','repairSerials'];
+    if (!old.folderId) allowed.push('folderId');
+    return {...old,...pick(item,allowed)};
+}
+
 export function applyChanges(store,actor,changes,bindings={}) {
     const {section,user} = actor;
+    const cs = user.role === 'hr' ? csEditContext(store[section],changes,user) : null;
     if (changes.ca_users) changeDirectory(store,actor,changes.ca_users,bindings);
     // Validate parent links against orders written in this same transaction.
     const keys = Object.keys(changes).filter(k => k !== 'ca_users').sort((a,b) => Number(b === 'ca_orders') - Number(a === 'ca_orders'));
@@ -344,11 +537,17 @@ export function applyChanges(store,actor,changes,bindings={}) {
             const put = section ? delta.put : delta.put.filter(i => (key === 'ca_cs_chats' ? i.serviceSection : sectionOf(i)) === name);
             if (!put.length && !delta.remove.length) continue;
             db[key] = patchList(db[key],{put,remove:delta.remove},(item,old) => {
+                if (key === 'ca_orders' || key === 'ca_customer_folders') item = warrantyFields(item);
                 let next = item;
                 if (!section) next = changeCustomer(store,user,key,item,old,db);
                 else if (worker(user)) next = changeWorker(db,user,key,item,old);
+                else if (cs) next = csEdit(key,item,old,cs);
                 else requireAccess(manager(user) && (key !== 'ca_custom_jobs' || admin(user)));
-                if (key === 'ca_tasks') validateTask(db,store.directory,next,old);
+                if (key === 'ca_tasks') {
+                    if (next && !manager(user)) requireAccess(!next.arabiDisposition);
+                    stampImport(db,user,next,old);
+                    validateTask(db,store.directory,next,old);
+                }
                 if (key === 'ca_orders' && next) {
                     requireAccess(sectionOf(next) === name);
                     // A stale staff edit (e.g. payment approval) must never
