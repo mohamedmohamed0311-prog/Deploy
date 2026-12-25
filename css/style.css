@@ -1501,7 +1501,7 @@ body:has(#view-admin-dashboard:not(.hidden)) #ambientBg::after {
     html[dir=rtl] #mainNav { left: auto; right: 0; direction: rtl; transform: translateX(105%); }
     html[dir=rtl] .mobile-menu-open #mainNav { transform: none; }
     #authNavBox span { display: none; }
-    #authNavBox button, #mobileMenuBtn, #langToggleBtn, #siteHeader button[onclick="toggleTheme()"] {
+    #authNavBox button, #mobileMenuBtn, #langToggleBtn, #themeToggleBtn {
         width: 42px; height: 42px; display: grid; place-items: center; padding: 0;
     }
     #langToggleLabel { display: none; }
