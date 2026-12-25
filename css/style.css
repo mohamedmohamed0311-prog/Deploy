@@ -1545,7 +1545,12 @@ body:has(#view-admin-dashboard:not(.hidden)) #ambientBg::after {
     #view-home { background: #081d34; }
     #homeHeroBleed { box-shadow: none; }
     #homeGallerySection .home-hero-img { display: block; width: 100%; height: clamp(180px,58vw,360px); object-fit: cover; }
-    #homeGalleryBar { bottom: .65rem; }
+    /* Put the controls below the short mobile slides so they don't obscure the photo. */
+    #homeGallerySection { background:#081d34; }
+    #homeGalleryBar {
+        position:relative; inset:auto; transform:none; width:max-content;
+        margin:auto; background:transparent;
+    }
     #homeBar {
         flex: 1; gap: 1.25rem; padding: clamp(20px,4svh,40px) clamp(18px,5vw,38px);
         justify-content: center; background: radial-gradient(ellipse at top right,#0c4563,transparent 70%),#081d34;
