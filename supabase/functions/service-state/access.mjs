@@ -42,6 +42,9 @@ const login = s => String(s || '').trim().toLowerCase();
 const admin = u => ['head-admin','executive'].includes(u?.role);
 const manager = u => admin(u) || u?.role === 'hr';
 const worker = u => u?.role === 'technician';
+const fieldStaff = u => worker(u) || u?.role === 'hr';
+const fullAdmin = u => admin(u) && u.access === 'both';
+const combinedWorker = u => worker(u) && u.access === 'both';
 const linked = (t,u) => !!u && (t.assignedTo === u.username || t.assistantTo === u.username);
 const byId = rows => new Map(rows.map(r => [r.id,r]));
 const usable = (u,assistant) => worker(u) && (assistant ? u.position === 'assistant' : !u.position || u.position === 'technician');
@@ -163,7 +166,7 @@ export function sectionOf(job) {
 }
 
 function releaseInvalid(section,users) {
-    const team = new Map(users.filter(u => belongs(u,section.name) && worker(u)).map(u => [u.username,u]));
+    const team = new Map(users.filter(u => belongs(u,section.name) && fieldStaff(u)).map(u => [u.username,u]));
     section.ca_live_locations = section.ca_live_locations.filter(l => team.has(l.id));
     for (const task of section.ca_tasks) {
         if (task.status === 'Done') continue; // historical attribution stays with the job
@@ -178,6 +181,7 @@ function releaseInvalid(section,users) {
         }
         if (current && !task.assignedTo && !task.assistantTo) {
             task.status = 'Open';
+            task.assignedAt = task.acceptedBy = task.acceptedAt = task.acceptedLocation = null;
             task.unassignedSince = new Date().toISOString();
         }
     }
@@ -190,6 +194,19 @@ export function actorFor(directory,auth,requested) {
     const section = user.role === 'customer' ? null : requested || (user.access === 'both' ? 'ac' : user.access);
     requireAccess(section === null ? user.role === 'customer' : sections.includes(section) && belongs(user,section));
     return {user,section};
+}
+
+// Only fetch the second operational row when it participates in this request.
+// A shared technician's feed depends on both versions even when just polling.
+export function serviceKeys({user,section},changes) {
+    if (!section) return {read:['ac','other','site','other_site'],extra:[]};
+    const read = [section,section === 'ac' ? 'site' : 'other_site'];
+    const extra = [];
+    const other = section === 'ac' ? 'other' : 'ac';
+    if (combinedWorker(user)) read.push(other);
+    else if ((fullAdmin(user) && changes?.ca_users) ||
+        (user.role === 'hr' && user.access === 'both' && changes?.ca_live_locations)) extra.push(other);
+    return {read,extra};
 }
 
 export function registerCustomer(directory,auth) {
@@ -215,7 +232,8 @@ export function project(store,actor) {
 function staffOrCustomerView(store,actor) {
     const {user,section} = actor;
     const profile = pick(user,profileFields);
-    const view = {profile, section, canSwitch:user.access === 'both', data:{}};
+    const view = {profile, section, canSwitch:user.access === 'both' && !worker(user),
+        combinedTasks:combinedWorker(user), data:{}};
     const out = view.data;
     if (section === null) {
         Object.assign(out,storefront(store),{ca_users:[profile],ca_orders:[],ca_tasks:[],ca_cs_chats:[],ca_customer_folders:[]});
@@ -241,11 +259,15 @@ function staffOrCustomerView(store,actor) {
     }
     const db = store[section];
     Object.assign(out,publishedText(pick(catalogFor(store,section) || {},publicKeys)));
-    out.ca_users = store.directory.filter(u => visible(u,section) && (manager(user) || u.role !== 'customer')).map(u => ({
-        ...pick(u,profileFields), ...(editableAccount(actor,u) ? {manageable:true} : {})
+    out.ca_users = store.directory.filter(u => (manager(user) || u.role !== 'customer') &&
+        (visible(u,section) || (combinedWorker(user) && worker(u)))).map(u => ({
+        ...pick(u,profileFields), ...(editableAccount(actor,u) ? {manageable:true} : {}),
+        ...(fullAdmin(user) && fieldStaff(u) ? {serviceAccess:u.access} : {})
     }));
     if (user.role === 'hr') {
-        Object.assign(out,pick(db,['ca_areas','ca_cs_chats','ca_live_locations','ca_import_ledger']));
+        Object.assign(out,pick(db,['ca_areas','ca_cs_chats','ca_import_ledger']));
+        const team = new Set(out.ca_users.filter(worker).map(u => u.username));
+        out.ca_live_locations = db.ca_live_locations.filter(l => l.id === user.username || team.has(l.id));
         out.ca_daily_collections = dailyCollections(db,out.ca_users);
         out.ca_orders = db.ca_orders.filter(o => !warrantyOrder(o)).map(operationalRow);
         out.ca_tasks = db.ca_tasks.map(operationalRow);
@@ -255,9 +277,14 @@ function staffOrCustomerView(store,actor) {
     } else if (admin(user)) {
         Object.assign(out,pick(db,[...listKeys,'ca_areas','ca_revenue_reset_baseline']));
     } else if (worker(user)) {
-        out.ca_tasks = db.ca_tasks.filter(t => linked(t,user));
-        const orders = new Set(out.ca_tasks.map(t => t.orderId));
-        out.ca_orders = db.ca_orders.filter(o => orders.has(o.id));
+        out.ca_tasks = [];
+        out.ca_orders = [];
+        for (const name of combinedWorker(user) ? sections : [section]) {
+            const jobs = store[name].ca_tasks.filter(t => linked(t,user));
+            const orders = new Set(jobs.map(t => t.orderId).filter(Boolean));
+            out.ca_tasks.push(...jobs);
+            out.ca_orders.push(...store[name].ca_orders.filter(o => orders.has(o.id)));
+        }
         out.ca_live_locations = db.ca_live_locations.filter(l => l.id === user.username);
     }
     return view;
@@ -284,7 +311,7 @@ function patchList(rows,delta,convert) {
 }
 export function editableAccount(actor,target) {
     return admin(actor.user) && target && visible(target,actor.section) &&
-        target.id !== actor.user.id && target.access !== 'both' &&
+        target.id !== actor.user.id && (target.access !== 'both' || (fullAdmin(actor.user) && fieldStaff(target))) &&
         (!admin(target) || actor.user.access === 'both') && target.role !== 'head-admin';
 }
 function changeDirectory(store,actor,delta,bindings) {
@@ -302,6 +329,16 @@ function changeDirectory(store,actor,delta,bindings) {
         requireAccess(['customer','technician','admin','executive','hr'].includes(item.role));
         requireAccess(item.role !== 'executive' || user.access === 'both');
         const row = pick(item,profileFields);
+        // Scope is independent of job title. Never grant a second section from
+        // profile metadata, a raw access field or a single-section manager.
+        if (Object.hasOwn(item,'serviceAccess')) {
+            requireAccess(fullAdmin(user) && fieldStaff(row) && ['ac','other','both'].includes(item.serviceAccess));
+            row.access = item.serviceAccess;
+        } else if (fieldStaff(row) && !old) {
+            row.access = fullAdmin(user) && row.role === 'hr' ? 'both' : section;
+        } else if (old?.access === 'both' && !fieldStaff(row)) {
+            row.access = section;
+        }
         if (old) {
             requireAccess(old.username === row.username && old.role !== 'customer');
             requireAccess(row.role !== 'customer');
@@ -309,15 +346,16 @@ function changeDirectory(store,actor,delta,bindings) {
         }
         const email = emailFor(row.username);
         requireAccess(row.username && bindings[email] && !store.directory.some(u => emailFor(u.username) === email || u.authId === bindings[email]));
-        return {...row,authId:bindings[email],access:section,...(row.role === 'customer' ? {membership:[section]} : {})};
+        return {...row,authId:bindings[email],access:row.access || section,...(row.role === 'customer' ? {membership:[section]} : {})};
     });
     requireAccess(new Set(store.directory.map(u => u.authId).filter(Boolean)).size === store.directory.filter(u => u.authId).length);
     releaseInvalid(store[section],store.directory);
+    if (fullAdmin(user)) releaseInvalid(store[section === 'ac' ? 'other' : 'ac'],store.directory);
 }
 
 export function moveWorker(store,actor,id) {
     const u = store.directory.find(p => p.id === id);
-    requireAccess(actor.user.access === 'both' && editableAccount(actor,u) && worker(u));
+    requireAccess(fullAdmin(actor.user) && editableAccount(actor,u) && worker(u) && u.access !== 'both');
     u.access = actor.section === 'ac' ? 'other' : 'ac';
     releaseInvalid(store[actor.section],store.directory);
 }
@@ -373,11 +411,27 @@ function changeCustomer(store,user,key,item,old,db) {
     return chat;
 }
 
-function changeWorker(db,user,key,item,old) {
-    if (key === 'ca_live_locations') {
-        requireAccess((item || old).id === user.username);
-        return item;
+// Keep one current point per account. A shared account has the same point
+// in both maps, even while the operator is viewing just one section.
+function sharePosition(store,user,delta) {
+    requireAccess(fieldStaff(user) && delta.put.length + delta.remove.length === 1);
+    const point = delta.put[0];
+    requireAccess((point ? point.id : delta.remove[0]) === user.username);
+    if (point) {
+        requireAccess(Number.isFinite(point.lat) && Math.abs(point.lat) <= 90 &&
+            Number.isFinite(point.lng) && Math.abs(point.lng) <= 180);
     }
+    const at = new Date().toISOString();
+    for (const name of sections.filter(s => belongs(user,s))) {
+        const db = store[name];
+        const others = db.ca_live_locations.filter(l => l.id !== user.username);
+        if (point) others.push({id:user.username,lat:point.lat,lng:point.lng,at,
+            accuracy:Number.isFinite(point.accuracy) ? Math.max(0,point.accuracy) : 0});
+        db.ca_live_locations = others;
+    }
+}
+
+function changeWorker(db,user,key,item,old) {
     requireAccess(item);
     if (key === 'ca_orders') {
         requireAccess(old && db.ca_tasks.some(t => t.orderId === old.id && linked(t,user)));
@@ -531,10 +585,16 @@ export function applyChanges(store,actor,changes,bindings={}) {
             continue;
         }
         requireAccess(listKeys.includes(key) && Array.isArray(delta.put) && Array.isArray(delta.remove));
+        if (key === 'ca_live_locations') {
+            sharePosition(store,user,delta);
+            continue;
+        }
         if (!section) requireAccess(['ca_tasks','ca_orders','ca_cs_chats'].includes(key) && !delta.remove.length);
-        for (const name of section ? [section] : sections) {
+        const split = !section || combinedWorker(user);
+        if (combinedWorker(user)) requireAccess(['ca_tasks','ca_orders'].includes(key) && !delta.remove.length);
+        for (const name of split ? sections : [section]) {
             const db = store[name];
-            const put = section ? delta.put : delta.put.filter(i => (key === 'ca_cs_chats' ? i.serviceSection : sectionOf(i)) === name);
+            const put = !split ? delta.put : delta.put.filter(i => (key === 'ca_cs_chats' ? i.serviceSection : sectionOf(i)) === name);
             if (!put.length && !delta.remove.length) continue;
             db[key] = patchList(db[key],{put,remove:delta.remove},(item,old) => {
                 if (key === 'ca_orders' || key === 'ca_customer_folders') item = warrantyFields(item);

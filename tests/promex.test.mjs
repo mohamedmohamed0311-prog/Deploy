@@ -108,13 +108,44 @@ function browser(snapshot) {
         MutationObserver:class{observe(){}},navigator:{},location:{hash:''},snapshot,TextEncoder,crypto:{randomUUID},confirm:()=>true};
     ctx.window=ctx;
     return runInNewContext(source+'\n'+[
-        'acceptSnapshot(snapshot); showToast=renderAdminDashboard=renderArabiPage=()=>{};',
+        'acceptSnapshot(snapshot); showToast=renderAdminDashboard=renderArabiPage=startLocationSharing=()=>{};',
         'getCurrentViewId=()=>"arabi"; window.XLSX={}; readSheetMatrix=async file=>file.rows; parseArabiRows=rows=>rows;',
-        '({state,getTaskCounts,getTasksForCounter,reassignTask,setArabiDisposition,buildTaskRow,canAcceptPayments,',
-        'importCustomerRows,handleArabiFile,makeArabiOrder,deleteSheet,deleteArabiRow,sheetUploads,clearArabiRows,plateField,customerDetails,',
+        '({state,document,applyRoleBasedNav,refreshQuickNav,getTaskCounts,getTasksForCounter,reassignTask,setArabiDisposition,buildTaskRow,canAcceptPayments,',
+        'importCustomerRows,handleArabiFile,makeArabiOrder,deleteSheet,deleteArabiRow,sheetUploads,clearArabiRows,plateField,customerDetails,insDetailHtml,',
         'changes:()=>JSON.parse(JSON.stringify(changesSince(cloud.base,cloud.values)))})'
     ].join('\n'),ctx);
 }
+test('mobile shortcuts use desktop navigation permissions and technician dashboard aliases',()=>{
+    const {view}=setup();
+    for(const [id,expected] of [[0,['home','dashboard','chats']],[1,['home','dashboard','chats']],
+        [3,['home','dashboard']],[4,['home','products','tech-fix']]]) {
+        const app=browser(view(id));
+        let clicked;
+        const links={};
+        function element(key) {
+            let hidden=false;
+            return {classList:{toggle(name,value){hidden=value},add(){hidden=true},remove(){hidden=false},contains(){return hidden}},
+                setAttribute(name,value){this[name]=value},removeAttribute(name){delete this[name]},
+                click(){clicked=key},querySelector:()=>({})};
+        }
+        const buttons=['home','dashboard','chats','products','tech-fix'].map(view=>({
+            ...element(view),dataset:{view,en:view,ar:view}
+        }));
+        const dock=links.quickNav={...element('dock'),hidden:true,querySelectorAll:()=>buttons};
+        app.document.getElementById=key=>links[key] ||= element(key);
+        app.document.querySelector=key=>element(key);
+        app.applyRoleBasedNav();
+        app.refreshQuickNav(id===3?'tech-dashboard':'home');
+        assert.equal(dock.hidden,false);
+        assert.deepEqual(buttons.filter(b=>!b.hidden).map(b=>b.dataset.view),expected);
+        assert.equal(buttons.find(b=>b['aria-current']==='page').dataset.view,id===3?'dashboard':'home');
+        for(const b of buttons) {
+            if(b.hidden) {assert.equal(b.onclick,null);continue;}
+            b.onclick();
+            assert.equal(clicked,b.dataset.view==='dashboard'?'#authNavBox button':'nav-'+b.dataset.view);
+        }
+    }
+});
 test('Arabi dispositions isolate waiting, late, workshop and delayed jobs, return clears both assignees',()=>{
     const {ac,view,save}=setup();
     ac.ca_tasks=[{...row('t'),phase:'workshop',assignedTo:'user3',assistantTo:'old',delay:{until:'2026-01-01'},
@@ -194,6 +225,33 @@ test('Arabi batches with the same filename stay separate across admin and CS imp
     save(0,admin.changes());
     assert.equal(ac.ca_tasks.length,0);
 });
+test('Warranty combines historical imports, handoffs, reports and linked account events without crossing customers or CS finance limits',()=>{
+    const {view,ac}=setup();
+    ac.ca_customer_folders=[{id:'f',name:'Test',accountId:'id4',history:[
+        {issue:'Legacy issue',notes:'<old note>',at:'2025-03-02',taskId:'removed'},
+        {issue:'Service issue',taskId:'root',at:'2026-01-01'}],
+        warranty:{startMonth:'2026-01',payments:{'2026-01':{paid:true,amount:250,ref:'payment-private',paidAt:'2026-01-02'}}}}];
+    ac.ca_tasks=[{...row('root'),assignedTo:'user3',acceptedAt:'2026-01-02',status:'Done',completedAt:'2026-01-03'},
+        {...row('child'),parentTaskId:'root',status:'Done',completedAt:'2026-01-04',techNotes:{text:'Service notes'},
+            repairPhotos:{fanSerial:'https://example.org/photo.jpg'},repairSerials:{fanSerial:{value:'004-Z'}},amountReceived:990},
+        {...row('external'),title:'Unrelated customer',folderId:'other'}];
+    ac.ca_orders=[{id:'ord',username:'user4',type:'Product',itemTitle:'Unit order',date:'2026-01-05',
+        customerFeedback:{rating:5,message:'Excellent',submittedAt:'2026-01-06'}},
+        {id:'other',username:'unrelated',itemTitle:'Unrelated customer'}];
+    ac.ca_cs_chats=[{id:'chat',customerUserId:'id4',topic:'Visit time',messages:[{text:'Visit tomorrow'}]},
+        {id:'other-chat',customerUserId:'other',topic:'Unrelated customer'}];
+    for(const id of [0,1]) {
+        const snap=view(id);
+        const html=browser(snap).insDetailHtml(snap.data.ca_customer_folders[0]);
+        for (const text of ['Customer history','Legacy issue','&lt;old note&gt;','Service issue','Name3','Service notes',
+            '004-Z','Unit order','Excellent','Visit tomorrow']) assert.ok(html.includes(text),text);
+        assert.ok(html.indexOf('Excellent')<html.indexOf('Legacy issue'));
+        assert.doesNotMatch(html,/Unrelated customer|<old note>/);
+        if (id===0) assert.match(html,/payment-private/);
+        else assert.doesNotMatch(html,/payment-private|990 EGP|Payment calendar/);
+    }
+});
+
 test('photo editor keeps separate strings and untrusted text stays escaped',()=>{
     const app=browser(setup().view(1));
     const task={id:'test',status:'Done',repairPhotos:{fanSerial:'a',fanModel:'b'},repairSerials:{fanSerial:{value:'000<&"A'}}};

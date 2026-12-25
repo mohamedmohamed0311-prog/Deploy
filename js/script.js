@@ -46,7 +46,7 @@ function canSaveKey(key) {
     const role = state.currentUser?.role;
     if (role === 'customer') return ['ca_orders','ca_tasks','ca_cs_chats'].includes(key);
     if (role === 'technician') return ['ca_orders','ca_tasks','ca_live_locations'].includes(key);
-    if (role === 'hr') return ['ca_orders','ca_tasks','ca_cs_chats','ca_customer_folders','ca_import_ledger'].includes(key);
+    if (role === 'hr') return ['ca_orders','ca_tasks','ca_cs_chats','ca_customer_folders','ca_import_ledger','ca_live_locations'].includes(key);
     return isTopAdmin(role);
 }
 
@@ -96,6 +96,8 @@ function acceptSnapshot(snapshot,pending={},requestedSection=cloud.section) {
     cloud.siteVersion = snapshot.siteVersion;
     cloud.section = section || null;
     cloud.canSwitch = canSwitch === true;
+    cloud.combinedTasks = snapshot.combinedTasks === true;
+    if (!cloud.combinedTasks) techScope = 'both';
     cloud.revision = revision;
     cloud.base = new Map(Object.entries(data).map(([key,value]) => [key,JSON.stringify(value)]));
     cloud.values = new Map(cloud.base);
@@ -136,6 +138,14 @@ async function syncService(poll=false) {
                 section:cloud.section,revision:cloud.revision,changes});
             if (snapshot.unchanged) {
                 if (cloud.renderPending) cloudRerender();
+                return;
+            }
+            if (snapshot.profile?.role !== state.currentUser.role ||
+                !!snapshot.combinedTasks !== !!cloud.combinedTasks || !!snapshot.canSwitch !== !!cloud.canSwitch) {
+                // Never merge queued work from a previous role into a narrower view.
+                cloud.values.clear();
+                document.body.hidden = true;
+                location.reload();
                 return;
             }
             const pending = changesSince(snapshot.conflict ? cloud.base : sent,cloud.values);
@@ -192,9 +202,38 @@ window.addEventListener('beforeunload',e => {
     e.returnValue = '';
 });
 
+let techScope = 'both';
+function scopeLabel(scope) {
+    if (scope === 'both') return L('Both','القسمان');
+    return scope === 'other' ? L('Other appliances','الأجهزة الأخرى') : L('AC','التكييفات');
+}
+function techTasksInView() {
+    return state.tasks.filter(task => isTaskAssignedTo(task,state.currentUser.username) &&
+        (!cloud.combinedTasks || techScope === 'both' || isNonAcAppliance(task) === (techScope === 'other')));
+}
+
 function renderServiceSwitcher() {
     const box = document.getElementById('serviceSwitcher');
     if (!box) return;
+    if (cloud.combinedTasks) {
+        box.hidden = !['tech-home','tech-dashboard'].includes(getCurrentViewId());
+        box.setAttribute('aria-label',L('Filter my tasks','تصفية مهامي'));
+        box.replaceChildren();
+        for (const scope of ['both','ac','other']) {
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.textContent = scope === 'both' ? L('All tasks','كل المهام') : scopeLabel(scope);
+            btn.setAttribute('aria-pressed',String(techScope === scope));
+            btn.onclick = () => {
+                if (scope === techScope) return;
+                techScope = scope;
+                renderServiceSwitcher();
+                refreshAfterTaskChange();
+            };
+            box.appendChild(btn);
+        }
+        return;
+    }
     box.hidden = !cloud.canSwitch || ['home','reviews'].includes(getCurrentViewId());
     if (cloud.canSwitch && box.childElementCount === 2) {
         for (const btn of box.children) btn.setAttribute('aria-pressed',String(btn.value === cloud.section));
@@ -246,7 +285,7 @@ function resetSectionViews() {
     if (cleanContent) {
         const main = document.getElementById('appMain');
         const switcher = document.getElementById('serviceSwitcher');
-        for (const child of [...main.children]) if (child !== switcher) child.remove();
+        for (const child of [...main.children]) if (child !== switcher && child.id !== 'csLocationBox') child.remove();
         main.append(cleanContent.cloneNode(true));
     }
 }
@@ -273,22 +312,6 @@ async function switchService(section) {
         if (cloud.section === section) { document.body.hidden = true; location.reload(); }
         else showToast(L('Unable to switch. Please try again.', 'تعذر التبديل. حاول مرة أخرى.'),'error');
     } finally { document.body.inert = false; cloud.switching = false; }
-}
-
-async function moveWorker(id) {
-    const worker = state.users.find(u => u.id === id && u.role === 'technician');
-    if (!cloud.canSwitch || !worker) return;
-    const to = nonAcView() ? L('Air conditioning','التكييفات') : L('Other appliances','الأجهزة الأخرى');
-    if (!confirm(L('Move ' + worker.name + ' to ' + to + '? Open assignments will be released. Completed jobs stay here.',
-        'نقل ' + worker.name + ' إلى ' + to + '؟ ستُلغى تكليفاته المفتوحة وتبقى المهام المنجزة هنا.'))) return;
-    try {
-        document.body.inert = true;
-        await syncService();
-        const result = await serviceRequest({action:'move',id,section:cloud.section,revision:cloud.revision});
-        acceptSnapshot(result);
-        if (result.conflict) showToast(L('Team changed. Please retry.','تم تعديل الفريق. حاول مرة أخرى.'),'info');
-        cloudRerender();
-    } catch { reportSyncError(); } finally { document.body.inert = false; }
 }
 
 function mergeCsChat(a, b) {
@@ -470,8 +493,10 @@ setInterval(() => {
         ca_about_videos:state.aboutVideos,ca_tasks:state.tasks}).catch(() => {});
 },300000);
 
-async function uploadJobImage(blob) {
-    const path = 'jobs/' + cloud.section + '/' + crypto.randomUUID() + '.jpg';
+async function uploadJobImage(blob, taskId) {
+    const task = state.tasks.find(t => t.id === taskId);
+    if (!task) throw Error('Job unavailable');
+    const path = 'jobs/' + (isNonAcAppliance(task) ? 'other' : 'ac') + '/' + crypto.randomUUID() + '.jpg';
     const bucket = supabaseClient.storage.from(CLOUD_BUCKET);
     const {error} = await bucket.upload(path,blob,{contentType:blob.type || 'image/jpeg',upsert:false});
     if (error) throw error;
@@ -2664,7 +2689,7 @@ function buildArDynamic() {
 
 Object.assign(AR_UI, {
     'Map': 'الخريطة',
-    'Live location of every technician and assistant': 'الموقع المباشر لكل فني ومساعد',
+    'Team locations': 'مواقع فريق العمل',
     'Nobody is sharing a location right now': 'لا أحد يشارك موقعه الآن',
     'Labor Dashboard': 'لوحة العمال',
     'Jobs done by each technician and assistant, with customer ratings and your own rating': 'المهام المنجزة لكل فني ومساعد، مع تقييمات العملاء وتقييمك الخاص',
@@ -2956,7 +2981,7 @@ function navigateTo(viewId, fromHistory = false) {
     if (target) target.classList.remove('hidden');
     renderServiceSwitcher();
 
-    const activeNav = document.getElementById(`nav-${viewId}`) || (viewId === 'tech-home' ? document.getElementById('nav-home') : null);
+    const activeNav = document.getElementById('nav-' + navView(viewId));
     if (activeNav) {
         activeNav.classList.add('nav-link-active');
     }
@@ -3277,12 +3302,13 @@ function closeLogoutModal() {
 
 async function confirmLogout() {
     closeLogoutModal();
-    if (state.currentUser?.role === 'technician') stopLocationSharing();
+    if (sharesLocation()) stopLocationSharing();
     document.body.inert = true;
     try { await syncService(); } catch {
         if (!confirm(L('Changes could not be saved. Log out and discard unsaved changes?',
             'تعذّر حفظ التغييرات. تسجيل الخروج وتجاهل التغييرات غير المحفوظة؟'))) {
             document.body.inert = false;
+            if (sharesLocation()) startLocationSharing();
             return;
         }
     }
@@ -3300,8 +3326,7 @@ async function confirmLogout() {
 let orderToDeleteId = null;
 
 function canManageAccount(u) {
-    return !!u && isTopAdmin(state.currentUser?.role) && u.id !== state.currentUser.id &&
-        u.role !== 'head-admin' && (u.role !== 'executive' || (cloud.canSwitch && u.manageable === true));
+    return u?.manageable === true && isTopAdmin(state.currentUser?.role) && u.id !== state.currentUser.id;
 }
 
 function openDeleteUserModal(userId, username) {
@@ -3402,6 +3427,7 @@ function confirmDeleteUser() {
 // ================= NAVBAR USER STATUS DISPLAY =================
 function renderAuthBox() {
     const box = document.getElementById('authNavBox');
+    let accountDetails = '';
     if (state.currentUser) {
         const isNavAdmin = isStaffRole(state.currentUser.role);
         const isTechnicianUser = state.currentUser.role === 'technician';
@@ -3411,6 +3437,7 @@ function renderAuthBox() {
         }
 
         const roleLabel = getPositionLabel(state.users.find(u => u.id === state.currentUser.id) || state.currentUser);
+        accountDetails = `<small><bdi>${escapeHtml(displayName)}</bdi> · ${escapeHtml(roleLabel)}</small>`;
         box.innerHTML = `
             <div class="flex items-center space-x-2">
                 <button aria-label="${L('Account','الحساب')}" onclick="navigateTo('${isNavAdmin ? 'admin-dashboard' : 'customer-dashboard'}')" class="text-xs font-bold px-2.5 sm:px-3 h-9 sm:h-auto sm:py-2 rounded-xl bg-sky-50 dark:bg-slate-800 border border-sky-200 dark:border-slate-700 text-sky-600 dark:text-sky-400 hover:bg-sky-100 transition flex items-center gap-2 shadow-sm">
@@ -3431,6 +3458,17 @@ function renderAuthBox() {
             </button>
         `;
     }
+    const tools = document.getElementById('drawerTools');
+    if (!tools) return;
+    const accountLabel = !state.currentUser ? t('btn_login_signup', 'Login / Sign Up')
+        : isStaffRole(state.currentUser.role) ? L('Dashboard', 'لوحة التحكم') : L('My account', 'حسابي');
+    tools.innerHTML = `
+        <button type="button" onclick="closeMobileMenu(); document.querySelector('#authNavBox button').click()">
+            <i class="fa-solid fa-circle-user"></i><span>${escapeHtml(accountLabel)}${accountDetails}</span>
+        </button>
+        <button type="button" onclick="toggleTheme()"><i class="fa-solid fa-circle-half-stroke"></i>${L('Light / dark mode','الوضع الفاتح / الداكن')}</button>
+        <button type="button" onclick="toggleLanguage()"><i class="fa-solid fa-language"></i>${L('العربية','English')}</button>
+        ${state.currentUser ? `<button type="button" onclick="closeMobileMenu(); openLogoutModal()"><i class="fa-solid fa-right-from-bracket"></i>${L('Sign out','تسجيل الخروج')}</button>` : ''}`;
 }
 
 
@@ -6980,10 +7018,13 @@ function deleteCustomerFolder(id) {
 // A registered customer account with the same phone is this folder's profile
 function findProfileForFolder(folder) {
     const linked = folder.accountId && state.users.find(u => u.role === 'customer' && u.id === folder.accountId);
-    if (linked) return linked;
+    if (folder.accountId) return linked || null;
     const digits = intakePhoneDigits(folder.phone);
-    if (digits.length < 7) return null;
-    return state.users.find(u => u.role === 'customer' && [u.whatsapp, u.contactPhone].some(p => intakePhoneDigits(p) === digits)) || null;
+    const customers = state.users.filter(u => u.role === 'customer');
+    const matches = digits.length >= 7
+        ? customers.filter(u => [u.whatsapp,u.contactPhone].some(p => intakePhoneDigits(p) === digits))
+        : customers.filter(u => folder.source === 'account' && folder.key === intakeFolderKey({name:u.name || u.username}));
+    return matches.length === 1 ? matches[0] : null;
 }
 
 function customerDetails(folder, profile = findProfileForFolder(folder)) {
@@ -7005,44 +7046,115 @@ function customerDetails(folder, profile = findProfileForFolder(folder)) {
     ).join('')}</dl>`;
 }
 
-// The history log: what was imported, plus everything that happened to the folder's tasks and orders
-function buildFolderEvents(folder, tasks, profile) {
+// Use the current section's authorized snapshot. Older imports can have history
+// without a surviving task, and handoffs can lack the original folder ID.
+function buildFolderEvents(folder, profile) {
     const events = [];
+    const financial = canAcceptPayments();
+    const orders = state.orders.filter(o => (financial || o.type !== 'Warranty') &&
+        (o.folderId === folder.id || (profile && (o.userId ? o.userId === profile.id :
+            String(o.username || '').toLowerCase() === profile.username.toLowerCase()))));
+    const orderIds = new Set(orders.map(o => o.id));
+    const taskIds = new Set((folder.history || []).map(h => h.taskId).filter(Boolean));
+    for (const task of state.tasks) {
+        if (task.folderId === folder.id || orderIds.has(task.orderId)) taskIds.add(task.id);
+    }
+    let size;
+    do {
+        size = taskIds.size;
+        for (const task of state.tasks) if (taskIds.has(task.parentTaskId)) taskIds.add(task.id);
+    } while (size !== taskIds.size);
+    const tasks = state.tasks.filter(t => taskIds.has(t.id) && (!t.folderId || t.folderId === folder.id));
     const person = username => {
         const u = state.users.find(x => x.username === username);
         return u ? (u.name || u.username) : '@' + username;
     };
     (folder.history || []).forEach(h => {
         events.push({
-            icon: 'fa-circle-exclamation', tone: 'bg-amber-100 text-amber-600 dark:bg-amber-950 dark:text-amber-400',
-            label: `${L('Issue', 'العطل')}: ${cleanArabicText(h.issue)}`,
+            icon: 'fa-circle-exclamation',
+            label: [L('Issue','العطل'),cleanArabicText(h.issue || '')].filter(Boolean).join(' · '),
             detail: h.notes ? `${L('Call center notes', 'ملاحظات الكول سنتر')}: ${h.notes}` : '',
-            sub: [h.address, h.areaCode ? `${L('Area code', 'كود المنطقة')} ${h.areaCode}` : '', h.file].filter(Boolean).join(' · '),
+            sub: [h.taskId,h.address,h.areaCode,h.file].filter(Boolean).join(' · '),
             when: h.at
         });
     });
     const roleName = r => isTopAdmin(r) ? L('Admin', 'الأدمن') : r === 'hr' ? L('Customer Services', 'خدمة العملاء') : '';
     const byLine = meta => meta ? `${L('by', 'بواسطة')} ${meta.name || meta.username || ''}${roleName(meta.role) ? ' (' + roleName(meta.role) + ')' : ''}` : '';
-    // Task title only shown when the folder has several tasks (otherwise it repeats the issue above)
     tasks.forEach(t => {
-        const sub = tasks.length > 1 ? t.title : '';
+        const sub = [t.arabiOrderId || t.importedOrderId,t.id,t.title].filter(Boolean).join(' · ');
+        const status = dispositionLabel(t) || (t.status === 'Done' ? L('Completed','مكتملة') :
+            t.status === 'In Progress' ? L('In progress','قيد التنفيذ') :
+            t.delay ? L('Delayed','مؤجلة') : isTaskUnassigned(t) ? L('Unassigned','غير معيّنة') : L('Assigned','معيّنة'));
+        const notes = [...new Set([t.fix !== t.title && t.fix,t.officeNotes,t.callCenterNotes,t.notes,t.address].filter(Boolean))];
+        events.push({icon:'fa-screwdriver-wrench',label:[applianceLabel(applianceOf(t)),getPhaseLabel(getTaskPhase(t)),status].join(' · '),
+            sub,detail:notes.join(' · '),when:t.arabiDate || t.sheetDate || t.createdAt || t.createdDate});
+        if (techNoteHasContent(t) || getRepairPhotoCount(t)) {
+            events.push({icon:'fa-camera',label:L('Service report','تقرير الصيانة'),sub,job:t,
+                when:getTechNote(t).at || t.completedAt || t.completedDate || t.createdAt});
+        }
         if (t.parentTaskId) events.push({ icon: 'fa-arrow-right', label: `${L('Next step', 'المرحلة التالية')}: ${getPhaseLabel(getTaskPhase(t))}`, sub, when: t.createdAt });
-        if (t.assignedTo && t.assignedAt) events.push({ icon: 'fa-user-gear', label: `${L('Assigned to', 'تم التكليف إلى')} ${person(t.assignedTo)}`, detail: byLine(t.assignedBy), sub, when: t.assignedAt });
+        if (t.assignedTo) events.push({ icon: 'fa-user-gear', label: `${L('Assigned to', 'تم التكليف إلى')} ${person(t.assignedTo)}`, detail: byLine(t.assignedBy), sub, when: t.assignedAt || t.createdAt });
         if (t.assistantTo) events.push({ icon: 'fa-user-group', label: `${L('Assistant', 'المساعد')}: ${person(t.assistantTo)}`, detail: byLine(t.assistantBy), sub, when: (t.assistantBy && t.assistantBy.at) || t.assignedAt });
-        if (t.acceptedAt) events.push({ icon: 'fa-hand', label: L('Technician accepted', 'قبل الفني المهمة'), sub, when: t.acceptedAt });
-        if (t.delay && t.delay.at) events.push({ icon: 'fa-calendar-xmark', label: `${L('Delayed until', 'مؤجل حتى')} ${t.delay.until}`, detail: t.delay.reason, sub, when: t.delay.at });
+        if (t.acceptedAt) events.push({ icon:'fa-hand',label:L('Task accepted','تم قبول المهمة'),
+            detail:t.acceptedBy && person(t.acceptedBy),sub,when:t.acceptedAt });
+        if (t.delay) events.push({ icon: 'fa-calendar-xmark', label: `${L('Delayed until', 'مؤجل حتى')} ${t.delay.until}`, detail: t.delay.reason, sub, when: t.delay.at || t.delay.until });
         const doneAt = t.completedAt || t.completedDate;
         if (t.status === 'Done' && doneAt) {
             events.push({ icon: 'fa-circle-check', label: L('Job done', 'تم الإنجاز'), sub, when: doneAt });
-            if (Number(t.amountReceived) > 0) events.push({ icon: 'fa-money-bill-wave', label: `${L('Collected on site', 'تم التحصيل')}: ${Number(t.amountReceived).toLocaleString()} EGP`, sub, when: doneAt });
+            if (financial && Number(t.amountReceived) > 0) events.push({ icon:'fa-money-bill-wave',
+                label:L('Collected on site','تم التحصيل') + ' · ' + Number(t.amountReceived).toLocaleString() + ' EGP',
+                sub,detail:[t.paymentMethod,t.paymentStatus,t.paymentRef].filter(Boolean).join(' · '),when:doneAt });
         }
     });
-    if (profile) {
-        state.orders.filter(o => String(o.username).toLowerCase() === profile.username.toLowerCase()).forEach(o => {
-            events.push({ icon: 'fa-cart-shopping', label: `${L('Order placed', 'تم إنشاء الطلب')}: ${o.itemTitle}`, sub: o.id, when: o.createdAt || o.date });
-        });
+    for (const o of orders) {
+        const sub = [o.id,o.itemTitle,o.status].filter(Boolean).join(' · ');
+        events.push({icon:'fa-cart-shopping',label:L('Order placed','تم إنشاء الطلب'),sub,
+            detail:[o.customerComplain,o.customerAddress,o.notes].filter(Boolean).join(' · '),when:o.createdAt || o.date});
+        if (o.customerFeedback) {
+            const fb = o.customerFeedback;
+            events.push({icon:'fa-star',label:L('Customer feedback','تقييم العميل') + ' · ' + fb.rating + '/5',sub,
+                detail:fb.message || fb.text,when:fb.submittedAt || fb.submittedDate || o.completedAt});
+        }
+        if (financial && (o.type === 'Warranty' || (o.paymentStatus && o.paymentStatus !== 'none'))) {
+            events.push({icon:'fa-receipt',label:L('Payment','الدفع') + ' · ' + (o.type === 'Warranty' ? o.status : o.paymentStatus),sub,
+                detail:[o.amount && o.amount + ' EGP',o.gateway,o.transactionRef,o.warrantyMonth].filter(Boolean).join(' · '),
+                when:o.paymentDecidedAt || o.approvedAt || o.rejectedAt || o.date});
+        }
     }
-    return events.sort((a, b) => new Date(b.when || 0) - new Date(a.when || 0));
+    const start = folder.warranty?.startMonth || folder.coverageStart;
+    if (start) events.push({icon:'fa-shield-heart',label:L('Warranty start','بداية الضمان'),sub:insLabel(start),when:start+'-01'});
+    if (financial) for (const [month,p] of Object.entries(folder.warranty?.payments || {})) {
+        if (!p) continue;
+        events.push({icon:'fa-calendar-check',label:insLabel(month) + ' · ' +
+            (p.paid ? L('Warranty paid','تم سداد الضمان') : L('Marked unpaid','تم إلغاء السداد')),
+            detail:[p.paid && (p.amount || folder.warranty.amount || WARRANTY_FEE) + ' EGP',p.method,p.ref,p.by && person(p.by)].filter(Boolean).join(' · '),
+            when:p.paidAt || p.updatedAt});
+    }
+    if (profile) {
+        for (const chat of csVisibleChats().filter(c => c.customerUserId === profile.id)) {
+            events.push({icon:'fa-comments',label:L('Customer service chat','محادثة خدمة العملاء'),chat,
+                sub:[chat.topic,csAgentNames(chat)].filter(Boolean).join(' · '),when:chat.lastActivity || chat.createdAt});
+        }
+    }
+    return events.sort((a,b) => (Date.parse(b.when) || 0) - (Date.parse(a.when) || 0));
+}
+
+function customerHistoryHtml(folder,profile = findProfileForFolder(folder)) {
+    const events = buildFolderEvents(folder,profile);
+    return `<section class="customer-history">
+        <h3><i class="fa-solid fa-clock-rotate-left"></i> ${L('Customer history','سجل العميل')} <span>${events.length}</span></h3>
+        ${events.length ? `<ol tabindex="0" class="custom-scrollbar" aria-label="${L('Customer history','سجل العميل')}">
+        ${events.map(e => `<li>
+            <i class="fa-solid ${e.icon}" aria-hidden="true"></i>
+            <div><div class="history-title"><b dir="auto">${escapeHtml(e.label)}</b>
+                <time>${e.when ? escapeHtml(formatDateTime(e.when)) : ''}</time></div>
+                ${e.sub ? `<small dir="auto">${escapeHtml(e.sub)}</small>` : ''}
+                ${e.detail ? `<p dir="auto">${escapeHtml(e.detail)}</p>` : ''}
+                ${e.job ? `<div class="job-images">${renderRepairPhotosIcon(e.job,true)}${renderTechNoteView(e.job)}</div>` : ''}
+                ${e.chat ? `<details><summary>${L('Read conversation','عرض المحادثة')}</summary>${csMessagesHtml(e.chat)}</details>` : ''}
+            </div></li>`).join('')}</ol>` :
+            `<p>${L('No activity recorded yet.','لم يُسجل أي نشاط بعد.')}</p>`}
+    </section>`;
 }
 
 // ================= WARRANTY WIDGET (monthly payment tracking inside each customer folder) =================
@@ -7389,8 +7501,7 @@ function insRenderList(folders) {
         insPage.selId = first ? first.f.id : null;
     }
     const top = list.scrollTop;
-    const LIMIT = 80;
-    list.innerHTML = shown.length ? shown.slice(0, LIMIT).map((r, n) => {
+    list.innerHTML = shown.length ? shown.map((r, n) => {
         const dots = r.i ? Array.from({ length: 6 }, (_, k) => {
             const st = insCellState(r.i, insKey(r.i.nowIdx - 5 + k));
             return `<span class="ins-dot ins-d-${st}"></span>`;
@@ -7404,7 +7515,7 @@ function insRenderList(folders) {
             </span>
             <span class="flex flex-col items-end gap-1.5 shrink-0">${insStatusPill(r.f)}<span class="flex gap-1" dir="ltr">${dots}</span></span>
         </button>`;
-    }).join('') + (shown.length > LIMIT ? `<p class="text-center text-[11px] text-slate-400 py-2">${L(`Showing ${LIMIT} of ${shown.length}. Use search to narrow down.`, `عرض ${LIMIT} من ${shown.length}. استخدم البحث للتضييق.`)}</p>` : '')
+    }).join('')
         : `<p class="text-center text-xs text-slate-400 font-bold py-8">${L('No customers match.', 'لا يوجد عملاء مطابقون.')}</p>`;
     list.scrollTop = top;
 }
@@ -7447,9 +7558,12 @@ function insRenderDetail(folders) {
         box.innerHTML = `<div class="ins-card p-12 text-center space-y-3"><span class="ins-shield mx-auto !bg-sky-100 !text-sky-500 dark:!bg-sky-950"><i class="fa-solid fa-shield-heart"></i></span><p class="text-sm font-bold text-slate-500">${L('Pick a customer to see their warranty calendar.', 'اختر عميلاً لعرض تقويم الضمان الخاص به.')}</p></div>`;
         return;
     }
+    const scroll = insPage.animate ? 0 : box.querySelector('.customer-history ol')?.scrollTop || 0;
     const html = insDetailHtml(f);
     insPage.animate = false;
     box.innerHTML = html;
+    const timeline = box.querySelector('.customer-history ol');
+    if (timeline) timeline.scrollTop = scroll;
     insCountUp(box, true);
 }
 
@@ -7462,6 +7576,7 @@ function insDetailHtml(f) {
         <h2 class="font-extrabold text-base">${L('Customer details','بيانات العميل')}</h2>
         ${customerDetails(f)}
         ${info ? `<span class="ins-pill ins-pill-slate"><i class="fa-regular fa-calendar"></i>${escapeHtml(insLabel(info.ins.startMonth, 'short'))} → ${escapeHtml(insLabel(insKey(info.end), 'short'))}</span>` : ''}
+        ${customerHistoryHtml(f)}
     </div>`;
 
     if (!canAcceptPayments()) return header + (f.coverageStart
@@ -8367,8 +8482,7 @@ function buildIntakeFolderHtml(folder) {
         </tr>
         ${open ? `<tr><td colspan="6" class="p-4 bg-slate-50 dark:bg-slate-800">
             ${customerDetails(folder,profile)}
-            ${state.tasks.filter(t => t.folderId === folder.id && t.status === 'Done').map(t =>
-                `<div class="job-images"><b>${escapeHtml(t.title || t.id)}</b>${renderRepairPhotosIcon(t,true)}${renderTechNoteView(t)}</div>`).join('')}
+            ${customerHistoryHtml(folder,profile)}
         </td></tr>` : ''}`;
 }
 
@@ -8939,7 +9053,29 @@ function formatAgo(iso) {
     return L(`${hours} h ago`, `منذ ${hours} ساعة`);
 }
 
-// Location sharing can no longer be paused: it is on for the whole session until the technician logs out.
+function sharesLocation(me = state.currentUser) {
+    return me?.role === 'technician' || me?.role === 'hr';
+}
+function csLocationEnabled(me = state.currentUser) {
+    return me?.role === 'hr' && sessionStorage.getItem('ca_cs_location') === me.id;
+}
+function canWatchLocation(me = state.currentUser) {
+    return me?.role === 'technician' || csLocationEnabled(me);
+}
+function toggleCsLocation() {
+    const me = state.currentUser;
+    if (me?.role !== 'hr') return;
+    if (csLocationEnabled(me) && ['on','starting'].includes(locShare.status)) {
+        stopLocationSharing();
+        syncService().catch(reportSyncError);
+        return;
+    }
+    sessionStorage.setItem('ca_cs_location',me.id);
+    locationPermissionWatch();
+    requestLocationNow();
+}
+
+// Technicians continue to share during the entire signed-in session.
 function isLocationSharingPaused(username) {
     try { appStorage.removeItem('ca_share_loc_off_' + username); } catch (e) {}
     return false;
@@ -8948,7 +9084,7 @@ function isLocationSharingPaused(username) {
 // ---- worker side ----
 function beginLocationWatch() {
     const me = state.currentUser;
-    if (!me || me.role !== 'technician' || isLocationSharingPaused(me.username)) return;
+    if (!canWatchLocation(me) || isLocationSharingPaused(me.username)) return;
     if (locShare.watchId !== null) return;
     locShare.user = me.username;
     locShare.watchId = navigator.geolocation.watchPosition(onMyPosition, onMyPositionError,
@@ -8968,8 +9104,8 @@ function locationPermissionWatch() {
     navigator.permissions.query({ name: 'geolocation' }).then(p => {
         p.onchange = () => {
             const me = state.currentUser;
-            if (!me || me.role !== 'technician') return;
-            if (p.state === 'denied') { stopLocationWatch(); locShare.status = 'blocked'; renderLocationShareControl(); }
+            if (!canWatchLocation(me)) return;
+            if (p.state === 'denied') onMyPositionError({code:1});
             else if (p.state === 'granted' && locShare.status !== 'on') requestLocationNow();
         };
     }).catch(() => {});
@@ -8977,7 +9113,7 @@ function locationPermissionWatch() {
 
 function requestLocationNow() {
     const me = state.currentUser;
-    if (!me || me.role !== 'technician') return;
+    if (!canWatchLocation(me)) return;
     locShare.user = me.username;
     if (!navigator.geolocation || !window.isSecureContext) {
         locShare.status = 'unsupported';
@@ -8988,7 +9124,7 @@ function requestLocationNow() {
     locShare.status = 'starting';
     renderLocationShareControl();
     navigator.geolocation.getCurrentPosition(pos => {
-        if (!state.currentUser || state.currentUser.username !== me.username) return;
+        if (!canWatchLocation() || state.currentUser.username !== me.username || locShare.user !== me.username) return;
         onMyPosition(pos);
         beginLocationWatch();
     }, onMyPositionError, { enableHighAccuracy: true, maximumAge: 0, timeout: 30000 });
@@ -8996,7 +9132,7 @@ function requestLocationNow() {
 
 function startLocationSharing() {
     const me = state.currentUser;
-    if (!me || me.role !== 'technician') return;
+    if (!canWatchLocation(me)) { renderLocationShareControl(); return; }
     isLocationSharingPaused(me.username); // clears any old "paused" flag
     locationPermissionWatch();
     if (locShare.user === me.username && ['on', 'starting', 'blocked', 'error', 'unsupported'].includes(locShare.status)) {
@@ -9014,9 +9150,9 @@ function stopLocationWatch() {
     if (locShare.timer) { clearInterval(locShare.timer); locShare.timer = null; }
 }
 
-// Only called on logout: stops tracking and removes the technician from the map.
 function stopLocationSharing() {
-    const id = locShare.user;
+    const id = locShare.user || state.currentUser?.username;
+    sessionStorage.removeItem('ca_cs_location');
     stopLocationWatch();
     if (id) writeLiveLocations(readLiveLocations().filter(l => l.id !== id));
     locShare.user = null;
@@ -9028,7 +9164,7 @@ function stopLocationSharing() {
 
 function onMyPosition(pos) {
     const me = state.currentUser;
-    if (!me || me.username !== locShare.user) return;
+    if (!canWatchLocation(me) || me.username !== locShare.user) return;
     const here = { lat: pos.coords.latitude, lng: pos.coords.longitude };
     const now = Date.now();
     const movedMeters = locShare.lastPos ? distanceKm(locShare.lastPos, here) * 1000 : Infinity;
@@ -9047,8 +9183,12 @@ function onMyPosition(pos) {
 }
 
 function onMyPositionError(err) {
+    if (!canWatchLocation() || state.currentUser.username !== locShare.user) return;
     if (err && err.code === 1) {            // permission denied
         stopLocationWatch();
+        writeLiveLocations(readLiveLocations().filter(l => l.id !== locShare.user));
+        locShare.lastWriteAt = 0;
+        locShare.lastPos = null;
         locShare.status = 'blocked';
     } else if (locShare.status !== 'on') {  // GPS unavailable / timed out; show a retry option
         stopLocationWatch();
@@ -9066,6 +9206,21 @@ function retryLocationSharing() { requestLocationNow(); }
 function renderLocationShareControl() {
     const box = document.getElementById('techLocationBox');
     const isTech = !!state.currentUser && state.currentUser.role === 'technician';
+    const csBox = document.getElementById('csLocationBox');
+    if (csBox) {
+        csBox.hidden = state.currentUser?.role !== 'hr';
+        const sharing = locShare.status === 'on';
+        const pending = locShare.status === 'starting';
+        const status = sharing ? L('Sharing your location with section admins','تشارك موقعك مع مسؤولي القسم') :
+            pending ? L('Waiting for location permission…','بانتظار إذن الموقع…') :
+            locShare.status === 'blocked' ? L('Allow location in your browser, then retry.','اسمح بالموقع في المتصفح ثم أعد المحاولة.') :
+            ['error','unsupported'].includes(locShare.status) ? L('Location unavailable. Check GPS and retry.','الموقع غير متاح. تحقق من تشغيل الموقع وأعد المحاولة.') :
+            L('Share your location with section admins until you stop or log out.','شارك موقعك مع مسؤولي القسم حتى توقف المشاركة أو تسجل الخروج.');
+        csBox.innerHTML = csBox.hidden ? '' : `<div class="cs-position">
+            <span><i class="fa-solid fa-location-dot ${sharing ? 'text-emerald-500' : 'text-sky-500'}"></i> ${status}</span>
+            <button type="button" onclick="toggleCsLocation()">${sharing || pending ? L('Stop sharing','إيقاف المشاركة') : L('Share location','مشاركة الموقع')}</button>
+        </div>`;
+    }
     if (box) {
         if (!isTech) box.innerHTML = '';
         else {
@@ -9197,10 +9352,10 @@ function mapMarkerIcon(worker, color, ring) {
     });
 }
 
-// Technician-role accounts that have a recent position (older than 30 minutes = not sharing).
+// Only the server-authorized locations for this team, excluding stale readings.
 function getMapWorkers() {
     const readings = new Map(readLiveLocations().map(l => [l.id, l]));
-    return state.users.filter(u => u.role === 'technician').map(u => {
+    return state.users.filter(u => sharesLocation(u)).map(u => {
         const r = readings.get(u.username);
         const age = r ? Date.now() - new Date(r.at).getTime() : Infinity;
         return {
@@ -9263,8 +9418,9 @@ function refreshLiveMap() {
         const name = w.user.username;
         shown.add(name);
         const isAssistant = isAssistantUser(w.user);
-        const color = isAssistant ? '#10b981' : '#0ea5e9';
-        const ring = isAssistant ? 'rgba(16,185,129,.55)' : 'rgba(14,165,233,.55)';
+        const cs = w.user.role === 'hr';
+        const color = cs ? '#8b5cf6' : isAssistant ? '#10b981' : '#0ea5e9';
+        const ring = cs ? 'rgba(139,92,246,.55)' : isAssistant ? 'rgba(16,185,129,.55)' : 'rgba(14,165,233,.55)';
         const icon = mapMarkerIcon(w, color, ring);
         if (liveMapMarkers[name]) {
             liveMapMarkers[name].setLatLng([w.pos.lat, w.pos.lng]);
@@ -9649,7 +9805,7 @@ window.closeOrderDetailsModal = closeOrderDetailsModal;
         if (typeof supabaseClient === 'undefined' || !supabaseClient) return;
         try {
             const blob = await (await fetch(full)).blob();
-            const url = await uploadJobImage(blob);
+            const url = await uploadJobImage(blob,taskId);
             const task = state.tasks.find(t => t.id === taskId);
             if (!task) return;
             const note = getTechNote(task);
@@ -9806,7 +9962,11 @@ async function savePhotoSerial(control) {
     const PHOTO_PENDING_IMG = 'data:image/svg+xml;utf8,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 140"><rect width="200" height="140" fill="#1e293b"/><g fill="none" stroke="#64748b" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"><rect x="62" y="44" width="76" height="52" rx="8"/><circle cx="100" cy="70" r="14"/></g><text x="100" y="122" font-size="11" text-anchor="middle" fill="#94a3b8" font-family="sans-serif">Waiting for upload...</text></svg>');
     const PHOTO_UNAVAILABLE_IMG = 'data:image/svg+xml;utf8,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 140"><rect width="200" height="140" fill="#7f1d1d"/><text x="100" y="64" font-size="13" text-anchor="middle" fill="white" font-family="sans-serif">Photo unavailable</text><text x="100" y="84" font-size="11" text-anchor="middle" fill="white" font-family="sans-serif">Ask technician to retry</text></svg>');
 
-    function repairPhotoDbKey(taskId, slot) { return [state.currentUser?.id, cloud.section, taskId, slot].join('::'); }
+    function repairPhotoDbKey(taskId, slot) {
+        const task = cloud.combinedTasks && state.tasks.find(t => t.id === taskId);
+        const section = task ? (isNonAcAppliance(task) ? 'other' : 'ac') : cloud.section;
+        return [state.currentUser?.id, section, taskId, slot].join('::');
+    }
     function repairPhotoImgId(taskId, slot) { return `rp-img-${taskId}-${slot}`; }
     function getCachedRepairPhoto(taskId, slot) { return repairPhotoCache[repairPhotoDbKey(taskId, slot)]; }
 
@@ -10060,7 +10220,7 @@ async function savePhotoSerial(control) {
         if (!supabaseClient) return false;
         try {
             const blob = await (await fetch(dataUrl)).blob();
-            const url = await uploadJobImage(blob);
+            const url = await uploadJobImage(blob,taskId);
             const task = state.tasks.find(t => t.id === taskId);
             if (!task || task.repairSerials?.[slot]?.captured !== captured) return false;
             task.repairPhotos = { ...(task.repairPhotos || {}), [slot]: url };
@@ -10149,10 +10309,9 @@ async function savePhotoSerial(control) {
         }
 
         // A delayed fix is hidden from the worker (as if finished) until its delay date arrives.
-        const allMine = state.tasks.filter(t => isTaskAssignedTo(t, state.currentUser.username) && getDelayState(t) !== 'delayed');
+        const allMine = techTasksInView().filter(t => getDelayState(t) !== 'delayed');
         // The technician's dashboard is about TODAY: what is due or was assigned today, plus anything already started.
-        const myTasks = allMine.filter(isTaskForToday);
-        const olderOpen = allMine.filter(t => t.status === 'Open' && !isTaskForToday(t)).length;
+        const myTasks = allMine.filter(t => isTaskForToday(t) || (t.status === 'Open' && !t.dueDate));
         const openCount = myTasks.filter(t => t.status === 'Open').length;
         const progressCount = myTasks.filter(t => t.status === 'In Progress').length;
         const activeTasks = myTasks.filter(t => t.status === 'Open' || t.status === 'In Progress');
@@ -10222,9 +10381,6 @@ async function savePhotoSerial(control) {
                     lane(L('In Progress', 'قيد التنفيذ'), 'fa-screwdriver-wrench', 'text-sky-500', progressSorted);
             }
         }
-        if (grid && olderOpen > 0) {
-            grid.insertAdjacentHTML('beforeend', `<p class="text-center text-[11px] font-bold text-slate-400 py-2"><i class="fa-regular fa-calendar me-1"></i>${L(`${olderOpen} earlier open task(s) are not shown here. Ask the admin to re-assign them for today.`, `${olderOpen} مهمة مفتوحة سابقة غير معروضة هنا. اطلب من المسؤول إعادة تعيينها لليوم.`)}</p>`);
-        }
         checkTechNotifications();
         renderLocationShareControl();
     }
@@ -10247,7 +10403,7 @@ async function savePhotoSerial(control) {
             dateBox.innerHTML = `<i class="fa-solid fa-calendar-day mr-1.5"></i>${new Date().toLocaleDateString(state.currentLang === 'ar' ? 'ar-EG' : 'en-US', { weekday: 'long', month: 'short', day: 'numeric' })}`;
         }
 
-        const myTasks = state.tasks.filter(t => isTaskAssignedTo(t, state.currentUser.username));
+        const myTasks = techTasksInView();
         const completedTasks = myTasks.filter(t => t.status === 'Done');
 
         // Today only: no week / month numbers and no older tasks on this page.
@@ -10316,7 +10472,7 @@ async function savePhotoSerial(control) {
                     <h3 class="font-bold text-sm mt-0.5">${escapeHtml(task.title)}</h3>
                 ${applianceBadge(task)}
                 </div>
-                <span class="text-[10px] font-extrabold uppercase px-2.5 py-1 rounded-full shrink-0 ${badgeStyle}">${task.priority}</span>
+                <span class="text-[10px] font-extrabold uppercase px-2.5 py-1 rounded-full shrink-0 ${badgeStyle}">${escapeHtml(task.priority || L('Normal','عادية'))}</span>
             </div>
             ${renderTaskDescription(task)}
             ${renderReceivedLine(task)}
@@ -10524,7 +10680,7 @@ async function savePhotoSerial(control) {
                 ${applianceBadge(task)}
                     ${phase !== 'unit' ? `<span class="inline-flex items-center mt-1 px-2 py-0.5 rounded-full text-[9px] font-extrabold bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300 uppercase">${escapeHtml(getPhaseLabel(phase))}</span>` : ''}
                 </div>
-                <span class="text-[10px] font-extrabold uppercase px-2.5 py-1 rounded-full shrink-0 ${badgeStyle}">${task.priority}</span>
+                <span class="text-[10px] font-extrabold uppercase px-2.5 py-1 rounded-full shrink-0 ${badgeStyle}">${escapeHtml(task.priority || L('Normal','عادية'))}</span>
             </div>
             ${renderTaskDescription(task)}
             ${renderTaskDelayBlock(task)}
@@ -10622,6 +10778,12 @@ async function savePhotoSerial(control) {
                     <label class="block font-bold uppercase text-slate-500 mb-1">Position</label>
                     <select id="staffPosition" required class="${STAFF_INPUT_CLS}"></select>
                 </div>
+                ${isRealHead ? `<div id="staffScopeWrap" class="md:col-span-2" hidden>
+                    <label for="staffScope" class="block font-bold mb-1">${L('Service access','الأقسام المتاحة')}</label>
+                    <select id="staffScope" class="${STAFF_INPUT_CLS}">
+                        ${['ac','other','both'].map(key => `<option value="${key}">${scopeLabel(key)}</option>`).join('')}
+                    </select>
+                </div>` : ''}
                 <div class="md:col-span-2">
                     <label class="block font-bold uppercase text-slate-500 mb-1">Full Name</label>
                     <input type="text" id="staffFullName" required placeholder="e.g., Mona Adel" class="${STAFF_INPUT_CLS}">
@@ -10664,7 +10826,8 @@ async function savePhotoSerial(control) {
             </form>`;
 
         if (editing) {
-            document.getElementById('staffCategory').value = getUserCategoryKey(editing) || 'executive';
+            document.getElementById('staffCategory').value = getUserCategoryKey(editing) ||
+                (editing.role === 'technician' ? 'technical' : editing.role === 'hr' ? 'customer-service' : 'executive');
             updateStaffPositionOptions(editing.position);
             document.getElementById('staffFullName').value = editing.name || '';
             document.getElementById('staffUsername').value = editing.username || '';
@@ -10683,6 +10846,13 @@ async function savePhotoSerial(control) {
         const wrap = document.getElementById('staffPositionWrap');
         if (!cat || !pos || !wrap) return;
         const def = getStaffCategories()[cat.value];
+        const scopeWrap = document.getElementById('staffScopeWrap');
+        if (scopeWrap) {
+            scopeWrap.hidden = !['technician','hr'].includes(def?.role);
+            const current = state.users.find(u => u.id === editingStaffId);
+            document.getElementById('staffScope').value = current?.serviceAccess ||
+                (def?.role === 'hr' ? 'both' : cloud.section);
+        }
         if (!def) {
             wrap.classList.add('hidden');
             pos.required = false;
@@ -10963,7 +11133,6 @@ async function savePhotoSerial(control) {
     function renderTeamCards() {
         const grid = document.getElementById('manageTeamGrid');
         if (!grid || !state.currentUser || !isTopAdmin(state.currentUser.role)) return;
-        const isRealHead = cloud.canSwitch;
         const searchBox = document.getElementById('manageTeamSearch');
         const term = searchBox ? searchBox.value.trim().toLowerCase() : '';
         const staff = state.users
@@ -10982,9 +11151,9 @@ async function savePhotoSerial(control) {
         };
         grid.innerHTML = staff.map(u => {
             const canChange = canManageAccount(u);
-            const transfer = cloud.canSwitch && u.role === 'technician' ?
-                `<button type="button" class="worker-transfer" onclick="moveWorker('${u.id}')"><i class="fa-solid fa-right-left"></i>
-                ${nonAcView() ? L('Move to AC','نقل إلى التكييفات') : L('Move to other appliances','نقل إلى الأجهزة الأخرى')}</button>` : '';
+            const scope = u.serviceAccess && cloud.canSwitch && canChange ?
+                `<button type="button" class="worker-transfer" onclick="openStaffAccountModal('${u.id}');document.getElementById('staffScope').focus()">
+                <i class="fa-solid fa-layer-group"></i>${L('Service access','الأقسام المتاحة')} · ${scopeLabel(u.serviceAccess)}</button>` : '';
             const actions = canChange ? `
                 <button onclick="openStaffAccountModal('${u.id}')" class="w-8 h-8 rounded-lg text-sky-500 hover:bg-sky-50 dark:hover:bg-slate-800 transition" title="Edit Staff Account"><i class="fa-solid fa-pen-to-square"></i></button>
                 <button onclick="openDeleteUserModal('${u.id}', '${u.username}')" class="w-8 h-8 rounded-lg text-red-500 hover:bg-red-50 dark:hover:bg-slate-800 transition" title="Delete Staff Account"><i class="fa-solid fa-trash-can"></i></button>` : '';
@@ -11000,8 +11169,8 @@ async function savePhotoSerial(control) {
                         <span class="inline-block mt-1.5 text-[10px] font-extrabold px-2.5 py-1 rounded-full ${roleColors[u.role] || 'bg-slate-100 text-slate-500'}">${escapeHtml(getPositionLabel(u))}</span>
                     </div>
                     <div class="flex items-center shrink-0">${actions}</div>
-                ${transfer}
                 </div>
+                ${scope}
                 <div class="grid grid-cols-2 gap-2 text-[11px]">
                     <div class="rounded-xl bg-slate-50 dark:bg-slate-800/60 px-3 py-2">
                         <span class="block text-[9px] font-bold uppercase text-slate-400"><i class="fa-brands fa-whatsapp me-1"></i>${L('WhatsApp', 'واتساب')}</span>
@@ -11282,6 +11451,34 @@ async function savePhotoSerial(control) {
         if (preview) preview.innerHTML = `<img src="${dataUrl}" class="w-full h-full object-cover" alt="Preview">`;
     }
 
+    // Submit only this account. A moved worker may disappear from the current
+    // team and open jobs in either section can be released in the same save.
+    async function saveStaffAccount(item,previous) {
+        document.body.inert = true;
+        try {
+            await syncService();
+            // A location heartbeat can advance the version during registration.
+            // Retry the directory write only, never register an Auth user twice.
+            for (let attempt=0; attempt<4; attempt++) {
+                const fresh = state.users.find(u => u.id === item.id);
+                if (previous ? (!canManageAccount(fresh) || JSON.stringify(previous) !== JSON.stringify(fresh)) : fresh) {
+                    showToast(L('This account changed. Please reopen it.','تغيرت بيانات الحساب. افتحه من جديد.'),'info');
+                    closeStaffAccountModal();
+                    return false;
+                }
+                const result = await serviceRequest({action:'write',section:cloud.section,revision:cloud.revision,
+                    changes:{ca_users:{put:[item],remove:[]}}});
+                acceptSnapshot(result);
+                if (!result.conflict) return true;
+            }
+            showToast(L('Team data changed. Please retry.','تغيرت بيانات الفريق. أعد المحاولة.'),'info');
+            return false;
+        } catch {
+            showToast(L('Account could not be saved. Please retry.','تعذر حفظ الحساب. أعد المحاولة.'),'error');
+            return false;
+        } finally { document.body.inert = false; }
+    }
+
     async function handleCreateStaffSubmit(e) {
         e.preventDefault();
 
@@ -11337,6 +11534,8 @@ async function savePhotoSerial(control) {
             return;
         }
 
+        const serviceAccess = cloud.canSwitch && ['hr','technician'].includes(role)
+            ? document.getElementById('staffScope').value : undefined;
         // ---- Edit an existing employee ----
         if (editingStaffId) {
             if (!editingUser) { showToast('Employee not found.', 'error'); closeStaffAccountModal(); return; }
@@ -11344,6 +11543,10 @@ async function savePhotoSerial(control) {
                 showToast('Only the Admin can add or delete an Executive Director.', 'error');
                 return;
             }
+            const before = editingUser.serviceAccess;
+            if (before && before !== serviceAccess && serviceAccess !== 'both' &&
+                !confirm(L('Remove access to the previous team? Open assignments in removed sections will be released. Completed work stays on record.',
+                    'إلغاء صلاحية القسم السابق؟ ستُلغى التكليفات المفتوحة في الأقسام المستبعدة وسيبقى سجل المهام المكتملة.'))) return;
             // Optional new password: the real login password is in Supabase Auth, so it is changed there first.
             const newPwEl = document.getElementById('staffNewPassword');
             const newPw = newPwEl ? newPwEl.value.trim() : '';
@@ -11358,17 +11561,9 @@ async function savePhotoSerial(control) {
                     await serviceRequest({action:'password',section:cloud.section,id:editingUser.id,password:newPw});
                 } catch { return authUnavailable(); }
             }
-            const oldRole = editingUser.role;
-            editingUser.name = name;
-            editingUser.role = role;
-            editingUser.position = position;
-            editingUser.category = category === 'executive' ? null : category;
-            editingUser.whatsapp = whatsapp;
-            editingUser.contactPhone = contactPhone;
-            if (pendingStaffPhotoDataUrl) editingUser.photo = pendingStaffPhotoDataUrl;
-            // Moved out of the Technical team: their open tasks go back to "Not Assigned".
-            if (oldRole === 'technician' && role !== 'technician') releaseTechnicianTasks(editingUser.username);
-            saveState();
+            const changed = {...editingUser,name,role,position,whatsapp,contactPhone,serviceAccess,
+                category:category === 'executive' ? null : category,photo:pendingStaffPhotoDataUrl || editingUser.photo};
+            if (!await saveStaffAccount(changed,editingUser)) return;
             showToast(newPw ? `${name} updated — new password set.` : `${name} updated.`, 'success');
             closeStaffAccountModal();
             renderAdminDashboard();
@@ -11409,6 +11604,7 @@ async function savePhotoSerial(control) {
             id: createDateBasedId('USR'),
             username,
             role,
+            serviceAccess,
             position,
             category: category === 'executive' ? null : category,
             name,
@@ -11418,8 +11614,7 @@ async function savePhotoSerial(control) {
             joinedDate: getLocalDateString()
         };
 
-        state.users.push(newStaff);
-        saveState();
+        if (!await saveStaffAccount(newStaff)) return;
         showToast(`${getPositionLabel(newStaff)} account created for ${name}.`, 'success');
 
         closeStaffAccountModal();
@@ -11771,7 +11966,7 @@ async function savePhotoSerial(control) {
         // Repair On-Site task for (another) technician to pick up.
         const handoffTitle = `${getPhaseLabel(nextPhase)}: ${itemTitle}`;
         const next = {
-            id: createDateBasedId('TSK'),
+            id: createDateBasedId('TSK',applianceOf(task)),
             title: handoffTitle,
             description: `${task.description}${note ? ` Part needed: ${note}.` : ''} Continues ${task.id}.`,
             assignedTo: '',
@@ -11993,7 +12188,7 @@ async function savePhotoSerial(control) {
         if (typeof updateChatsBadge === 'function') updateChatsBadge();
 
         // Technicians and assistants share their live position while they are logged in.
-        if (isTechnician) startLocationSharing();
+        if (isTechnician || isCustomerServices) startLocationSharing();
         else if (locShare.user) stopLocationSharing();
     }
 
@@ -12007,7 +12202,7 @@ async function savePhotoSerial(control) {
         if (window.__promexBootstrapped) return;
         window.__promexBootstrapped = true;
         cleanContent = document.createDocumentFragment();
-        for (const el of document.querySelectorAll('#appMain > :not(#serviceSwitcher)')) cleanContent.append(el.cloneNode(true));
+        for (const el of document.querySelectorAll('#appMain > :not(#serviceSwitcher):not(#csLocationBox)')) cleanContent.append(el.cloneNode(true));
         try { await restoreSession(); } finally { document.documentElement.classList.remove('resuming'); }
         setInterval(checkLateTasks, 10000);
         setInterval(checkTechNotifications, 10000);
@@ -13070,11 +13265,11 @@ function botDismissNudge() {
 
     // Red counter on the "Chats" nav icon: open chats with something new for this viewer.
     function updateChatsBadge() {
-        const badge = document.getElementById('navChatsBadge');
-        if (!badge) return;
         const n = csIsStaff() ? csVisibleChats().filter(c => c.status === 'open' && csIsUnread(c)).length : 0;
-        badge.textContent = n > 99 ? '99+' : String(n);
-        badge.classList.toggle('hidden', n === 0);
+        for (const badge of document.querySelectorAll('#navChatsBadge, #quickChatsBadge')) {
+            badge.textContent = n > 99 ? '99+' : String(n);
+            badge.classList.toggle('hidden', n === 0);
+        }
     }
 
     // ---- history details: duration, who closed it, rating ----
@@ -13386,8 +13581,8 @@ function botDismissNudge() {
         if (badge) {
             const names = csAgentNames(chat);
             badge.className = names
-                ? 'hidden sm:inline-block max-w-[12rem] truncate px-2.5 py-1 rounded-full bg-purple-100 text-purple-700 dark:bg-purple-950 dark:text-purple-400'
-                : 'hidden sm:inline-block px-2.5 py-1 rounded-full bg-amber-100 text-amber-700 dark:bg-amber-950 dark:text-amber-400';
+                ? 'inline-block sm:max-w-[12rem] sm:truncate px-2.5 py-1 rounded-full bg-purple-100 text-purple-700 dark:bg-purple-950 dark:text-purple-400'
+                : 'inline-block px-2.5 py-1 rounded-full bg-amber-100 text-amber-700 dark:bg-amber-950 dark:text-amber-400';
             badge.innerHTML = names
                 ? `<i class="fa-solid fa-headset me-1"></i>${escapeHtml(names)}`
                 : `<i class="fa-regular fa-clock me-1"></i>${L('Not answered yet', 'لم يتم الرد بعد')}`;
@@ -13606,29 +13801,50 @@ function botDismissNudge() {
     }
 
 
-// ================= MOBILE LEFT SLIDE-IN MENU =================
+// The drawer is the desktop nav itself. Shortcuts forward to its current links or the account button.
+function navView(view) {
+    if (view === 'tech-home') return 'home';
+    if (view === 'tech-dashboard' || view === 'admin-dashboard') return 'dashboard';
+    return view;
+}
 function refreshQuickNav(view) {
     const dock = document.getElementById('quickNav');
     if (!dock) return;
-    dock.hidden = !!state.currentUser && state.currentUser.role !== 'customer';
+    const staff = isStaffRole(state.currentUser?.role);
+    const menu = L('Menu', 'القائمة');
+    document.getElementById('mobileMenuBtn').setAttribute('aria-label', menu);
+    document.getElementById('mainNav').setAttribute('aria-label', menu);
+    dock.setAttribute('aria-label', L('Quick links', 'روابط سريعة'));
     dock.querySelectorAll('button').forEach(button => {
+        const target = button.dataset.view;
+        if (target) {
+            const link = target === 'dashboard' && staff ? document.querySelector('#authNavBox button')
+                : document.getElementById('nav-' + target);
+            button.hidden = !link || link.classList.contains('hidden') || (staff && ['products','tech-fix'].includes(target));
+            button.onclick = button.hidden ? null : () => link.click();
+        }
         button.querySelector('span').textContent = L(button.dataset.en, button.dataset.ar);
-        if (button.dataset.view === view) button.setAttribute('aria-current', 'page');
+        if (target && target === navView(view)) button.setAttribute('aria-current', 'page');
         else button.removeAttribute('aria-current');
     });
+    dock.hidden = false;
 }
+let menuOpener;
 function openMobileMenu() {
+    menuOpener = document.activeElement;
     document.body.classList.add('mobile-menu-open');
-    document.querySelector('.mobile-drawer-head button')?.focus();
     const h = document.getElementById('siteHeader'); if (h) h.classList.add('menu-open');
-    const b = document.getElementById('mobileMenuBtn'); if (b) b.setAttribute('aria-expanded', 'true');
+    document.getElementById('mainNav').scrollTop = 0;
+    document.querySelector('.mobile-drawer-head button')?.focus({preventScroll:true});
+    document.querySelectorAll('[aria-controls="mainNav"]').forEach(b => b.setAttribute('aria-expanded', 'true'));
 }
 function closeMobileMenu() {
     if (!document.body.classList.contains('mobile-menu-open')) return;
     document.body.classList.remove('mobile-menu-open');
-    document.getElementById('mobileMenuBtn')?.focus({ preventScroll: true });
+    (menuOpener?.closest?.('[aria-controls="mainNav"]') || document.getElementById('mobileMenuBtn'))?.focus({ preventScroll: true });
+    menuOpener = null;
     const h = document.getElementById('siteHeader'); if (h) h.classList.remove('menu-open');
-    const b = document.getElementById('mobileMenuBtn'); if (b) b.setAttribute('aria-expanded', 'false');
+    document.querySelectorAll('[aria-controls="mainNav"]').forEach(b => b.setAttribute('aria-expanded', 'false'));
 }
 function toggleMobileMenu() {
     document.body.classList.contains('mobile-menu-open') ? closeMobileMenu() : openMobileMenu();
@@ -13636,7 +13852,17 @@ function toggleMobileMenu() {
 document.addEventListener('click', e => {
     if (e.target.closest && e.target.closest('#mainNav a.nav-link')) closeMobileMenu();
 });
-document.addEventListener('keydown', e => { if (e.key === 'Escape') closeMobileMenu(); });
+document.addEventListener('keydown', e => {
+    if (!document.body.classList.contains('mobile-menu-open')) return;
+    if (e.key === 'Escape') closeMobileMenu();
+    if (e.key !== 'Tab') return;
+    const items = [...document.querySelectorAll('#mainNav :is(button,a[href])')].filter(el => el.getClientRects().length);
+    const first = items[0], last = items.at(-1);
+    if (document.activeElement === (e.shiftKey ? first : last)) {
+        e.preventDefault();
+        (e.shiftKey ? last : first)?.focus();
+    }
+});
 window.addEventListener('resize', () => { if (window.innerWidth >= 1024) closeMobileMenu(); });
 
 

@@ -1,5 +1,5 @@
 import { createClient } from 'npm:@supabase/supabase-js@2.57.4';
-import { actorFor, applyChanges, editableAccount, emailFor, moderateReview, moveWorker, project, registerCustomer, requireAccess, reviewFeed, storefront } from './access.mjs';
+import { actorFor, applyChanges, editableAccount, emailFor, moderateReview, moveWorker, project, registerCustomer, requireAccess, reviewFeed, serviceKeys, storefront } from './access.mjs';
 
 const api = createClient(Deno.env.get('SUPABASE_URL')!, Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!, {
     auth: { persistSession:false, autoRefreshToken:false }
@@ -90,9 +90,12 @@ Deno.serve(async req => {
                 return reply({ok:true});
             }
             if (body.action === 'password') requireAccess(typeof body.password === 'string');
-            const keys = actor.section === 'other' ? ['other','other_site'] : actor.section === 'ac' ? ['ac','site'] : ['ac','other','site','other_site'];
+            const {read,extra} = serviceKeys(actor,body.action === 'write' ? body.changes : null);
+            const keys = [...read,...extra];
             const expected = Object.fromEntries(['directory',...keys].map(k => [k,versions[k]]));
-            const rev = () => [actor.user.id,actor.section,...Object.values(expected)].join('/');
+            // Cross-section cleanup is committed under both version checks.
+            // Exclude those extra writes from a single-section reader's revision.
+            const rev = () => ['v5',actor.user.id,actor.section,expected.directory,...read.map(k => expected[k])].join('/');
             if (body.action === 'read' && body.revision === rev()) return reply({unchanged:true});
             const rows = await checked(table().select('key,value,version').in('key',keys));
             if (rows.length !== keys.length || rows.some((r:Row) => r.version !== expected[r.key])) continue;

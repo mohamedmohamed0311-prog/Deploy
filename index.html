@@ -56,7 +56,7 @@
             }
         }
     </script>
-    <link rel="stylesheet" href="css/style.css?v=promex2">
+    <link rel="stylesheet" href="css/style.css?v=promex4">
 </head>
 
 <body
@@ -127,6 +127,7 @@
                     class="nav-link hover:text-sky-500 hidden">Map</a>
                 <a href="javascript:void(0)" id="nav-warranty" onclick="navigateTo('warranty')"
                     class="nav-link hover:text-sky-500 hidden inline-flex items-center gap-1.5"><i class="fa-solid fa-shield-heart text-sky-500"></i><span data-i18n="nav_warranty">Warranty</span></a>
+                <div id="drawerTools" class="lg:hidden"></div>
             </nav>
 
             <!-- Actions & Utility -->
@@ -157,14 +158,18 @@
 
     <nav id="quickNav" dir="ltr" hidden aria-label="Quick links">
         <button data-en="Chat" data-ar="المحادثة" onclick="toggleContactBot()"><i class="fa-solid fa-headset"></i><span></span></button>
-        <button data-view="home" data-en="Home" data-ar="الرئيسية" onclick="goBrandHome()"><i class="fa-solid fa-house"></i><span></span></button>
-        <button data-view="products" data-en="Products" data-ar="المنتجات" onclick="navigateTo('products')"><i class="fa-solid fa-box"></i><span></span></button>
-        <button data-view="tech-fix" data-en="Repair" data-ar="الصيانة" onclick="navigateTo('tech-fix')"><i class="fa-solid fa-screwdriver-wrench"></i><span></span></button>
+        <button data-view="home" data-en="Home" data-ar="الرئيسية"><i class="fa-solid fa-house"></i><span></span></button>
+        <button data-view="dashboard" data-en="Dashboard" data-ar="لوحة التحكم"><i class="fa-solid fa-table-columns"></i><span></span></button>
+        <button data-view="chats" data-en="Chats" data-ar="المحادثات"><i class="fa-solid fa-comments"></i><span></span><b id="quickChatsBadge" class="chat-badge hidden"></b></button>
+        <button data-view="products" data-en="Products" data-ar="المنتجات"><i class="fa-solid fa-box"></i><span></span></button>
+        <button data-view="tech-fix" data-en="Repair" data-ar="الصيانة"><i class="fa-solid fa-screwdriver-wrench"></i><span></span></button>
+        <button id="quickMenuBtn" data-en="Menu" data-ar="القائمة" aria-controls="mainNav" aria-expanded="false" onclick="openMobileMenu()"><i class="fa-solid fa-bars"></i><span></span></button>
     </nav>
 
     <!-- MAIN APP VIEW PORT -->
     <main id="appMain" class="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-8 flex flex-col">
         <div id="serviceSwitcher" role="group" hidden></div>
+        <div id="csLocationBox" aria-live="polite" hidden></div>
 
         <!-- ================= PAGE 1: HOME PAGE ================= -->
         <section id="view-home" class="flex-1 flex flex-col">
@@ -814,11 +819,12 @@
                         <h3 class="font-bold text-sm flex items-center gap-2">
                             <i class="fa-solid fa-map-location-dot text-sky-500"></i> Map
                         </h3>
-                        <p class="text-[11px] text-slate-400 mt-0.5">Live location of every technician and assistant</p>
+                        <p class="text-[11px] text-slate-400 mt-0.5">Team locations</p>
                     </div>
                     <div class="flex items-center gap-3 text-[10px] font-bold text-slate-500 dark:text-slate-400">
                         <span class="flex items-center gap-1"><i class="fa-solid fa-circle text-sky-500"></i> Technician</span>
                         <span class="flex items-center gap-1"><i class="fa-solid fa-circle text-emerald-500"></i> Assistant</span>
+                        <span class="flex items-center gap-1"><i class="fa-solid fa-circle text-violet-500"></i> Customer Service</span>
                     </div>
                 </div>
                 <div class="relative isolate">
@@ -1465,6 +1471,6 @@
         style="display:none; width:0; height:0; border:0;"></iframe>
 
     <!-- APP ENGINE SCRIPT -->
-    <script src="js/script.js?v=promex1" defer></script>
+    <script src="js/script.js?v=promex4" defer></script>
 </body>
 </html>

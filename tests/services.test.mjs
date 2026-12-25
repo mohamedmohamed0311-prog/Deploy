@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {runInNewContext} from 'node:vm';
-import {actorFor, applyChanges, editableAccount, emailFor, moderateReview, moveWorker, project, registerCustomer, reviewFeed, sectionOf, storefront} from '../supabase/functions/service-state/access.mjs';
+import {actorFor, applyChanges, editableAccount, emailFor, moderateReview, moveWorker, project, registerCustomer, reviewFeed, sectionOf, serviceKeys, storefront} from '../supabase/functions/service-state/access.mjs';
 
 const users = [
     ['admin','head-admin'], ['مدير تجريبي','executive'], ['مشرف تجريبي','executive'],
@@ -227,6 +227,97 @@ test('new technician and assistant accounts join the creating section only',()=>
     assert.equal(project(store,actor).data.ca_users.filter(u=>u.id.startsWith('new-')).length,2);
     applyChanges(store,actor,{ca_tasks:delta({...store.other.ca_tasks[0],assignedTo:'new-technician',assistantTo:'new-assistant'})});
     assert.equal(store.other.ca_tasks[0].assignedTo,'new-technician');
+});
+
+test('both full admins can set service access, restricted admin manages Other technicians only',()=>{
+    const store=fixture();
+    const other=account(store,2);
+    const edit=(actor,id,fields)=>applyChanges(store,actor,{ca_users:delta({...users[id],...fields})});
+    edit(other,4,{name:'Other technician'});
+    assert.equal(store.directory[4].name,'Other technician');
+    assert.throws(()=>edit(other,4,{serviceAccess:'both'}),/denied/);
+    assert.throws(()=>edit(other,3,{serviceAccess:'other'}),/denied/);
+    edit(account(store,1,'ac'),3,{serviceAccess:'both'});
+    const tech=store.directory[3];
+    assert.equal(tech.access,'both');
+    assert.equal(editableAccount(other,tech),false);
+    assert.throws(()=>edit(other,3,{name:'Overwritten'}),/denied/);
+    assert.throws(()=>applyChanges(store,other,{ca_users:{put:[],remove:[tech.id]}}),/denied/);
+    const shared=project(store,other).data.ca_users.find(u=>u.id===tech.id);
+    assert.ok(shared);
+    assert.ok(!shared.serviceAccess && !shared.manageable && !shared.access);
+    const task=store.other.ca_tasks[0];
+    applyChanges(store,other,{ca_tasks:delta({...task,assignedTo:tech.username})});
+    const main=account(store,0,'ac');
+    assert.deepEqual(serviceKeys(main,{ca_users:{}}).extra,['other']);
+    assert.equal(project(store,main).data.ca_users.find(u=>u.id===tech.id).serviceAccess,'both');
+    edit(main,3,{serviceAccess:'ac'});
+    assert.equal(store.other.ca_tasks[0].assignedTo,'');
+    assert.equal(store.other.ca_tasks[0].assistantTo,'ot-helper');
+    assert.equal(store.ac.ca_tasks[0].assignedTo,tech.username);
+    assert.throws(()=>account(store,3,'other'));
+    assert.throws(()=>edit(main,3,{serviceAccess:'invalid'}),/denied/);
+});
+
+test('shared technicians receive their own work across both teams and updates stay with the source job',()=>{
+    const store=fixture();
+    const actor=account(store,3);
+    const ids=()=>project(store,actor).data.ca_tasks.map(t=>t.id);
+    assert.deepEqual(ids(),['t1']);
+    actor.user.access='both';
+    store.ac.ca_tasks[0].orderId='o1';
+    const ot=store.other.ca_tasks[0];
+    Object.assign(ot,{assignedTo:'ac-tech',orderId:'o2'});
+    const view=project(store,actor);
+    assert.ok(view.combinedTasks);
+    assert.deepEqual(ids(),['t1','t2']);
+    assert.deepEqual(view.data.ca_orders.map(o=>o.id),['o1','o2']);
+    assert.ok(serviceKeys(actor).read.includes('other'));
+    const ac=structuredClone(store.ac);
+    applyChanges(store,actor,{ca_orders:delta({...store.other.ca_orders[0],status:'In Progress'}),
+        ca_tasks:delta({...ot,status:'In Progress'})});
+    assert.deepEqual(ac,store.ac);
+    assert.equal(store.other.ca_orders[0].status,'In Progress');
+    assert.equal(store.other.ca_tasks[0].status,'In Progress');
+    assert.throws(()=>applyChanges(store,actor,{ca_tasks:delta({...store.other.ca_tasks[1],status:'Open'})}),/denied/);
+    assert.throws(()=>applyChanges(store,actor,{ca_tasks:delta({...ot,appliance:'ac'})}),/denied/);
+    assert.throws(()=>applyChanges(store,actor,{ca_tasks:{put:[],remove:['t2']}}),/denied/);
+    applyChanges(store,account(store,0,'ac'),{ca_users:delta({...users[3],serviceAccess:'other'})});
+    assert.throws(()=>account(store,3,'ac'),/denied/);
+    assert.deepEqual(project(store,account(store,3)).data.ca_tasks.map(t=>t.id),['t2']);
+    assert.equal(store.ac.ca_tasks[0].assignedTo,'');
+});
+
+test('CS defaults to both, can be limited, and only publishes its own live point to authorized maps',()=>{
+    const store=fixture(), admin=account(store,1,'other');
+    const cs={username:'agent',id:'agent-id',role:'hr',name:'Service'};
+    applyChanges(store,admin,{ca_users:delta(cs)},{[emailFor(cs.username)]:'auth-cs'});
+    const authCS={id:'auth-cs',email:emailFor(cs.username)};
+    const actor=actorFor(store.directory,authCS,'ac');
+    assert.ok(project(store,actor).canSwitch);
+    assert.equal(actorFor(store.directory,authCS,'other').section,'other');
+    const point={id:cs.username,lat:30,lng:31,accuracy:10,at:'2100-01-01',private:'unused'};
+    const share=record=>applyChanges(store,actor,{ca_live_locations:delta(record)});
+    assert.throws(()=>share({...point,id:'ac-tech'}),/denied/);
+    assert.throws(()=>share({...point,lat:95}),/denied/);
+    assert.throws(()=>applyChanges(store,actor,{ca_users:delta({...cs,role:'executive'})}),/denied/);
+    assert.deepEqual(serviceKeys(actor,{ca_live_locations:{}}).extra,['other']);
+    share(point);
+    for (const section of ['ac','other']) {
+        const p=project(store,account(store,0,section)).data.ca_live_locations.find(l=>l.id===cs.username);
+        assert.equal(p.lat,30);
+        assert.notEqual(p.at,point.at);
+        assert.equal(p.private,undefined);
+    }
+    assert.equal(project(store,account(store,3)).data.ca_live_locations.length,1);
+    assert.ok(!project(store,{user:{...cs,username:'colleague'},section:'ac'}).data.ca_live_locations.some(l=>l.id===cs.username));
+    applyChanges(store,actor,{ca_live_locations:{put:[],remove:[cs.username]}});
+    assert.ok(![...store.ac.ca_live_locations,...store.other.ca_live_locations].some(l=>l.id===cs.username));
+    share(point);
+    applyChanges(store,admin,{ca_users:delta({...cs,serviceAccess:'ac'})});
+    assert.throws(()=>actorFor(store.directory,authCS,'other'),/denied/);
+    assert.ok(!store.other.ca_live_locations.some(l=>l.id===cs.username));
+    assert.ok(store.ac.ca_live_locations.some(l=>l.id===cs.username));
 });
 
 function reviewedStore() {

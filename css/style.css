@@ -1486,7 +1486,18 @@ body:has(#view-admin-dashboard:not(.hidden)) #ambientBg::after {
 @media (min-width: 768px) { #homeBar button:is(:first-child,:last-child) i { display: none; } }
 :focus-visible { outline: 3px solid #0ea5e9; outline-offset: 3px; }
 @media (max-width: 1023px) {
-    #mainNav { overscroll-behavior: contain; }
+    #mainNav { overscroll-behavior: contain; height: 100dvh; }
+    #mainNav > * { flex: none; }
+    #mainNav .nav-link { align-items: center; gap: .55rem; min-height: 46px; }
+    #drawerTools { margin-top: .5rem; padding-block: .5rem; border-top: 1px solid #94a3b847; }
+    #drawerTools button {
+        display: flex; align-items: center; gap: .65rem; min-height: 46px; width: 100%;
+        border-radius: .75rem; padding: .6rem 1rem; text-align: start; white-space: normal;
+        font-size: .94rem; overflow-wrap: anywhere;
+    }
+    #drawerTools button:first-child, #drawerTools button:hover { background: #0ea5e919; }
+    #drawerTools i { width: 1.1rem; color: #0284c7; }
+    #drawerTools small { display: block; margin-top: .2rem; font-weight: 500; }
     html[dir=rtl] #mainNav { left: auto; right: 0; direction: rtl; transform: translateX(105%); }
     html[dir=rtl] .mobile-menu-open #mainNav { transform: none; }
     #authNavBox span { display: none; }
@@ -1496,8 +1507,9 @@ body:has(#view-admin-dashboard:not(.hidden)) #ambientBg::after {
     #langToggleLabel { display: none; }
     #siteHeader > div, #siteHeader > div > div:last-child, #authNavBox > div { gap: 4px; }
     #authNavBox > div > button { margin: 0; }
-    #adminDashSide { scroll-snap-type: x proximity; scrollbar-width: thin; }
-    #adminDashSide button { scroll-snap-align: start; padding-inline: .9rem; gap: .5rem; }
+    #adminDashSide { flex-wrap: wrap; overflow: visible; }
+    #adminDashSide button { flex: 1 1 8rem; min-width: 0; padding-inline: .65rem; gap: .4rem; }
+    #adminDashSide button span { white-space: normal; }
 }
 @media (max-width: 767px) {
     :root { --dock: calc(64px + env(safe-area-inset-bottom, 0px)); }
@@ -1505,15 +1517,21 @@ body:has(#view-admin-dashboard:not(.hidden)) #ambientBg::after {
     #appMain #homeBar { animation: none; }
     body:has(#quickNav:not([hidden])) { padding-bottom: var(--dock); }
     #quickNav:not([hidden]) {
-        display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); position: fixed;
+        display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0,1fr); position: fixed;
         z-index: 39; inset: auto 0 0; height: var(--dock); padding: 4px 8px env(safe-area-inset-bottom,0px);
         background: #fff; color: #475569; box-shadow: 0 -6px 24px #092c4d10; border-top: 1px solid #94a3b840;
     }
     .dark #quickNav:not([hidden]) { background: #0f172a; color: #cbd5e1; }
-    #quickNav button {
-        display: grid; align-content: center; justify-items: center; gap: 5px; border-radius: 15px;
-        font-size: 12px; line-height: 1.3; font-weight: 700; transition: background-color .2s, transform .15s;
+    #quickNav button:not([hidden]) {
+        display: grid; position: relative; align-content: center; justify-items: center; gap: 4px; border-radius: 15px;
+        font-size: clamp(10px, 3vw, 12px); line-height: 1.2; font-weight: 700; transition: background-color .2s, transform .15s;
     }
+    #quickNav button[hidden] { display: none; }
+    #quickChatsBadge { position: absolute; top: 0; right: 6%; }
+    #csWindowPane > div:first-child { flex-wrap: wrap; gap: .5rem; }
+    #csWindowPane > div:first-child > div { max-width: 100%; flex-wrap: wrap; }
+    #csWindowPane > div:first-child > div:first-child { width: 100%; flex-wrap: nowrap; }
+    #csWindowPane > div:first-child p, #csAgentBadge { overflow-wrap: anywhere; white-space: normal; }
     #quickNav i { font-size: 18px; }
     #quickNav [aria-current] { color: #0369a1; background: #e0f2fe; }
     .dark #quickNav [aria-current] { color: #7dd3fc; background: #0c4a6e; }
@@ -1578,6 +1596,7 @@ body:has(#view-admin-dashboard:not(.hidden)) #ambientBg::after {
     #adminTaskSearchBar > div { padding: .8rem; }
     #adminTaskSearchBar .relative { flex-basis: 100%; max-width: none; }
     #adminTasksSection tbody tr { grid-template-columns: minmax(0,1fr); }
+    #adminTasksSection tbody tr > td { grid-column: 1 / -1; }
     #adminTasksSection tbody tr > td { max-width: none; min-width: 0; }
     #adminTasksSection tbody tr > td[data-label]::before { color: #0284c7; }
     #view-customer-dashboard table:has(#custDashOrdersTable), #custDashOrdersTable { display: block; }
@@ -1778,6 +1797,34 @@ footer .promex { color:#fff; }
 .dark .customer-details a,.dark .bot-support a { color:#7dd3fc; }
 .customer-details a:hover,.bot-support a:hover { text-decoration:underline; }
 #insDetail { scroll-margin-top:6rem; }
+.cs-position {
+    display:flex; align-items:center; flex-wrap:wrap; justify-content:space-between; gap:.6rem;
+    margin-bottom:1rem; border:1px solid #0284c74d; background:#0284c70b; border-radius:1rem;
+    padding:.6rem .9rem; font-size:.85rem; font-weight:600;
+}
+.cs-position button {
+    color:white; background:#0369a1; padding:.6rem 1rem; border-radius:.75rem; font-weight:800;
+}
+.cs-position button:hover { background:#075985; }
+.customer-history { border-top:1px solid #94a3b845; padding-top:1rem; text-align:start; white-space:normal; }
+.customer-history h3 { display:flex; align-items:center; gap:.5rem; font-size:1rem; font-weight:800; }
+.customer-history h3 span,.customer-history li > i {
+    background:#e0f2fe; color:#075985; border-radius:1rem; text-align:center; font-size:.82rem;
+    min-width:1.8rem; padding:.28rem; line-height:1.3rem;
+}
+.customer-history ol { max-height:min(26rem,54vh); overflow:auto; margin-top:.6rem; padding-inline-end:.55rem; }
+.customer-history li {
+    display:grid; grid-template-columns:1.9rem minmax(0,1fr); gap:.7rem; align-items:start;
+    padding-block:.85rem; font-size:.86rem; overflow-wrap:anywhere;
+}
+.customer-history li + li { border-top:1px solid #94a3b830; }
+.customer-history .history-title { display:flex; justify-content:space-between; align-items:baseline; gap:.25rem .85rem; flex-wrap:wrap; }
+.customer-history small,.customer-history time { display:block; color:#475569; font-size:.76rem; }
+.customer-history p,.customer-history small,.customer-history details { margin-top:.3rem; }
+.customer-history summary { cursor:pointer; font-weight:700; color:#0369a1; }
+.dark .customer-history :is(small,time) { color:#cbd5e1; }
+.dark .customer-history summary { color:#7dd3fc; }
+.dark .customer-history h3 span,.dark .customer-history li > i { background:#0c4a6e; color:#bae6fd; }
 .job-images { margin-block:.6rem; }
 .photo-serial { display:flex; flex-wrap:wrap; align-items:end; gap:6px; margin-block:.6rem; font-size:.8rem; overflow-wrap:anywhere; }
 .photo-serial label { flex:1 0 105px; min-width:0; }
